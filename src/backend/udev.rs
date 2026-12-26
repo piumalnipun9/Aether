@@ -1122,6 +1122,7 @@ impl Udev {
             if let Some(powered) = powered {
                 self.set_output_powered(&output, &pinnacle.loop_handle, powered);
             }
+            pinnacle.return_windows_to_output(&output);
         } else {
             pinnacle.signal_state.output_connect.signal(&output);
         }

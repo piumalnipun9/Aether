@@ -23,6 +23,7 @@ use smithay::{
 
 use crate::{
     api::signal::Signal as _,
+    grab::resize_grab::ResizeEdge,
     shell::BTN_LEFT,
     state::{Pinnacle, State, WithState},
     window::WindowElement,
@@ -37,6 +38,8 @@ pub enum PointerFocusTarget {
     X11Surface(X11Surface),
     /// One of the shell's windows on this output.
     Shell(WeakOutput, ShellSurface),
+    /// The edge of a window, which it's resized by.
+    Edge(WindowElement, ResizeEdge),
 }
 
 /// Runs `func` with a shell window of `output`, if it still has it.
@@ -128,6 +131,7 @@ impl PointerFocusTarget {
                 .iter()
                 .find(|win| win.x11_surface() == Some(surf))
                 .cloned(),
+            PointerFocusTarget::Edge(window, _) => Some(window.clone()),
             PointerFocusTarget::Shell(..) => None,
         }
     }
@@ -138,14 +142,18 @@ impl PointerFocusTarget {
                 let map = layer_map_for_output(op);
                 map.layer_for_surface(surf, WindowSurfaceType::ALL).cloned()
             }),
-            PointerFocusTarget::X11Surface(_) | PointerFocusTarget::Shell(..) => None,
+            PointerFocusTarget::X11Surface(_)
+            | PointerFocusTarget::Shell(..)
+            | PointerFocusTarget::Edge(..) => None,
         }
     }
 
     pub fn popup_for(&self, pinnacle: &Pinnacle) -> Option<PopupKind> {
         match self {
             PointerFocusTarget::WlSurface(surf) => pinnacle.popup_manager.find_popup(surf),
-            PointerFocusTarget::X11Surface(_) | PointerFocusTarget::Shell(..) => None,
+            PointerFocusTarget::X11Surface(_)
+            | PointerFocusTarget::Shell(..)
+            | PointerFocusTarget::Edge(..) => None,
         }
     }
 
@@ -159,7 +167,9 @@ impl PointerFocusTarget {
                     _ => None,
                 })
             }),
-            PointerFocusTarget::X11Surface(_) | PointerFocusTarget::Shell(..) => None,
+            PointerFocusTarget::X11Surface(_)
+            | PointerFocusTarget::Shell(..)
+            | PointerFocusTarget::Edge(..) => None,
         }
     }
 
@@ -185,6 +195,7 @@ impl IsAlive for PointerFocusTarget {
             PointerFocusTarget::WlSurface(surf) => surf.alive(),
             PointerFocusTarget::X11Surface(surf) => surf.alive(),
             PointerFocusTarget::Shell(output, _) => output.is_alive(),
+            PointerFocusTarget::Edge(window, _) => window.alive(),
         }
     }
 }
@@ -202,7 +213,7 @@ impl DndFocus<State> for PointerFocusTarget {
         serial: &Serial,
     ) -> Option<Self::OfferData<S>> {
         match self {
-            PointerFocusTarget::Shell(..) => None,
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => None,
             PointerFocusTarget::WlSurface(wl_surface) => {
                 DndFocus::enter(wl_surface, data, dh, source, seat, location, serial)
                     .map(OfferData::Wayland)
@@ -223,7 +234,7 @@ impl DndFocus<State> for PointerFocusTarget {
         time: u32,
     ) {
         match self {
-            PointerFocusTarget::Shell(..) => (),
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(wl_surface) => {
                 let offer = match offer {
                     Some(OfferData::Wayland(offer)) => Some(offer),
@@ -250,7 +261,7 @@ impl DndFocus<State> for PointerFocusTarget {
         seat: &Seat<State>,
     ) {
         match self {
-            PointerFocusTarget::Shell(..) => (),
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(wl_surface) => {
                 let offer = match offer {
                     Some(OfferData::Wayland(offer)) => Some(offer),
@@ -277,7 +288,7 @@ impl DndFocus<State> for PointerFocusTarget {
         seat: &Seat<State>,
     ) {
         match self {
-            PointerFocusTarget::Shell(..) => (),
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(wl_surface) => {
                 let offer = match offer {
                     Some(OfferData::Wayland(offer)) => Some(offer),
@@ -308,6 +319,10 @@ impl PointerTarget<State> for PointerFocusTarget {
                     .set_cursor_image(CursorImageStatus::default_named());
                 with_shell(output, *surface, |bar| bar.pointer_moved(event.location));
             }
+            PointerFocusTarget::Edge(_, edge) => data
+                .pinnacle
+                .cursor_state
+                .set_cursor_image(CursorImageStatus::Named(edge.cursor_icon())),
             PointerFocusTarget::WlSurface(surf) => PointerTarget::enter(surf, seat, data, event),
             PointerFocusTarget::X11Surface(surf) => PointerTarget::enter(surf, seat, data, event),
         }
@@ -318,6 +333,7 @@ impl PointerTarget<State> for PointerFocusTarget {
             PointerFocusTarget::Shell(output, surface) => {
                 with_shell(output, *surface, |bar| bar.pointer_moved(event.location));
             }
+            PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => PointerTarget::motion(surf, seat, data, event),
             PointerFocusTarget::X11Surface(surf) => PointerTarget::motion(surf, seat, data, event),
         }
@@ -330,7 +346,7 @@ impl PointerTarget<State> for PointerFocusTarget {
         event: &pointer::RelativeMotionEvent,
     ) {
         match self {
-            PointerFocusTarget::Shell(..) => (),
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => {
                 PointerTarget::relative_motion(surf, seat, data, event);
             }
@@ -346,6 +362,7 @@ impl PointerTarget<State> for PointerFocusTarget {
                 let pressed = event.state == ButtonState::Pressed;
                 with_shell(output, *surface, |bar| bar.pointer_button(event.button, pressed));
             }
+            PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => PointerTarget::button(surf, seat, data, event),
             PointerFocusTarget::X11Surface(surf) => PointerTarget::button(surf, seat, data, event),
         }
@@ -359,6 +376,7 @@ impl PointerTarget<State> for PointerFocusTarget {
                     window.pointer_scrolled(horizontal, vertical);
                 });
             }
+            PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => PointerTarget::axis(surf, seat, data, frame),
             PointerFocusTarget::X11Surface(surf) => PointerTarget::axis(surf, seat, data, frame),
         }
@@ -366,7 +384,7 @@ impl PointerTarget<State> for PointerFocusTarget {
 
     fn frame(&self, seat: &Seat<State>, data: &mut State) {
         match self {
-            PointerFocusTarget::Shell(..) => (),
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => PointerTarget::frame(surf, seat, data),
             PointerFocusTarget::X11Surface(surf) => PointerTarget::frame(surf, seat, data),
         }
@@ -379,7 +397,7 @@ impl PointerTarget<State> for PointerFocusTarget {
         event: &pointer::GestureSwipeBeginEvent,
     ) {
         match self {
-            PointerFocusTarget::Shell(..) => (),
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => {
                 PointerTarget::gesture_swipe_begin(surf, seat, data, event);
             }
@@ -396,7 +414,7 @@ impl PointerTarget<State> for PointerFocusTarget {
         event: &pointer::GestureSwipeUpdateEvent,
     ) {
         match self {
-            PointerFocusTarget::Shell(..) => (),
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => {
                 PointerTarget::gesture_swipe_update(surf, seat, data, event);
             }
@@ -413,7 +431,7 @@ impl PointerTarget<State> for PointerFocusTarget {
         event: &pointer::GestureSwipeEndEvent,
     ) {
         match self {
-            PointerFocusTarget::Shell(..) => (),
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => {
                 PointerTarget::gesture_swipe_end(surf, seat, data, event);
             }
@@ -430,7 +448,7 @@ impl PointerTarget<State> for PointerFocusTarget {
         event: &pointer::GesturePinchBeginEvent,
     ) {
         match self {
-            PointerFocusTarget::Shell(..) => (),
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => {
                 PointerTarget::gesture_pinch_begin(surf, seat, data, event);
             }
@@ -447,7 +465,7 @@ impl PointerTarget<State> for PointerFocusTarget {
         event: &pointer::GesturePinchUpdateEvent,
     ) {
         match self {
-            PointerFocusTarget::Shell(..) => (),
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => {
                 PointerTarget::gesture_pinch_update(surf, seat, data, event);
             }
@@ -464,7 +482,7 @@ impl PointerTarget<State> for PointerFocusTarget {
         event: &pointer::GesturePinchEndEvent,
     ) {
         match self {
-            PointerFocusTarget::Shell(..) => (),
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => {
                 PointerTarget::gesture_pinch_end(surf, seat, data, event);
             }
@@ -481,7 +499,7 @@ impl PointerTarget<State> for PointerFocusTarget {
         event: &pointer::GestureHoldBeginEvent,
     ) {
         match self {
-            PointerFocusTarget::Shell(..) => (),
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => {
                 PointerTarget::gesture_hold_begin(surf, seat, data, event);
             }
@@ -498,7 +516,7 @@ impl PointerTarget<State> for PointerFocusTarget {
         event: &pointer::GestureHoldEndEvent,
     ) {
         match self {
-            PointerFocusTarget::Shell(..) => (),
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => {
                 PointerTarget::gesture_hold_end(surf, seat, data, event);
             }
@@ -510,7 +528,14 @@ impl PointerTarget<State> for PointerFocusTarget {
 
     fn leave(&self, seat: &Seat<State>, data: &mut State, serial: Serial, time: u32) {
         match self {
-            PointerFocusTarget::Shell(output, surface) => with_shell(output, *surface, |bar| bar.pointer_left()),
+            PointerFocusTarget::Shell(output, surface) => {
+                with_shell(output, *surface, |bar| bar.pointer_left());
+            }
+            // There may be nothing on the other side to change the cursor back.
+            PointerFocusTarget::Edge(..) => data
+                .pinnacle
+                .cursor_state
+                .set_cursor_image(CursorImageStatus::default_named()),
             PointerFocusTarget::WlSurface(surf) => {
                 PointerTarget::leave(surf, seat, data, serial, time);
             }
@@ -530,6 +555,7 @@ impl TouchTarget<State> for PointerFocusTarget {
                     bar.pointer_button(BTN_LEFT, true);
                 });
             }
+            PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => TouchTarget::down(surf, seat, data, event, seq),
             PointerFocusTarget::X11Surface(surf) => TouchTarget::down(surf, seat, data, event, seq),
         }
@@ -543,6 +569,7 @@ impl TouchTarget<State> for PointerFocusTarget {
                     bar.pointer_left();
                 });
             }
+            PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => TouchTarget::up(surf, seat, data, event, seq),
             PointerFocusTarget::X11Surface(surf) => TouchTarget::up(surf, seat, data, event, seq),
         }
@@ -559,6 +586,7 @@ impl TouchTarget<State> for PointerFocusTarget {
             PointerFocusTarget::Shell(output, surface) => {
                 with_shell(output, *surface, |bar| bar.pointer_moved(event.location));
             }
+            PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => {
                 TouchTarget::motion(surf, seat, data, event, seq);
             }
@@ -570,7 +598,7 @@ impl TouchTarget<State> for PointerFocusTarget {
 
     fn frame(&self, seat: &Seat<State>, data: &mut State, seq: Serial) {
         match self {
-            PointerFocusTarget::Shell(..) => (),
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => TouchTarget::frame(surf, seat, data, seq),
             PointerFocusTarget::X11Surface(surf) => TouchTarget::frame(surf, seat, data, seq),
         }
@@ -578,7 +606,7 @@ impl TouchTarget<State> for PointerFocusTarget {
 
     fn cancel(&self, seat: &Seat<State>, data: &mut State, seq: Serial) {
         match self {
-            PointerFocusTarget::Shell(..) => (),
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => TouchTarget::cancel(surf, seat, data, seq),
             PointerFocusTarget::X11Surface(surf) => TouchTarget::cancel(surf, seat, data, seq),
         }
@@ -586,7 +614,7 @@ impl TouchTarget<State> for PointerFocusTarget {
 
     fn shape(&self, seat: &Seat<State>, data: &mut State, event: &touch::ShapeEvent, seq: Serial) {
         match self {
-            PointerFocusTarget::Shell(..) => (),
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => TouchTarget::shape(surf, seat, data, event, seq),
             PointerFocusTarget::X11Surface(surf) => {
                 TouchTarget::shape(surf, seat, data, event, seq);
@@ -602,7 +630,7 @@ impl TouchTarget<State> for PointerFocusTarget {
         seq: Serial,
     ) {
         match self {
-            PointerFocusTarget::Shell(..) => (),
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => (),
             PointerFocusTarget::WlSurface(surf) => {
                 TouchTarget::orientation(surf, seat, data, event, seq);
             }
@@ -618,7 +646,7 @@ impl WaylandFocus for PointerFocusTarget {
         match self {
             PointerFocusTarget::WlSurface(surf) => Some(Cow::Borrowed(surf)),
             PointerFocusTarget::X11Surface(surf) => surf.wl_surface().map(Cow::Owned),
-            PointerFocusTarget::Shell(..) => None,
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => None,
         }
     }
 
@@ -626,7 +654,7 @@ impl WaylandFocus for PointerFocusTarget {
         match self {
             PointerFocusTarget::WlSurface(surf) => surf.same_client_as(object_id),
             PointerFocusTarget::X11Surface(surf) => surf.same_client_as(object_id),
-            PointerFocusTarget::Shell(..) => false,
+            PointerFocusTarget::Shell(..) | PointerFocusTarget::Edge(..) => false,
         }
     }
 }

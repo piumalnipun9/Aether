@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::{
+    output::OutputName,
     api::signal::SignalState,
     backend::{
         self, Backend,
@@ -238,6 +239,8 @@ pub struct Pinnacle {
     pub cursor_state: CursorState,
 
     pub pointer_contents: PointerContents,
+    /// Windows moved off of outputs that were unplugged, to move back when they return.
+    pub displaced_windows: HashMap<OutputName, Vec<crate::output::DisplacedWindow>>,
     pub last_pointer_focus: Option<<State as SeatHandler>::PointerFocus>,
 
     pub blocker_cleared_tx: std::sync::mpsc::Sender<Client>,
@@ -526,6 +529,7 @@ impl Pinnacle {
             cursor_state: CursorState::new(),
 
             pointer_contents: Default::default(),
+            displaced_windows: Default::default(),
             last_pointer_focus: Default::default(),
 
             blocker_cleared_tx,

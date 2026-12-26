@@ -518,6 +518,31 @@ impl LayoutTree {
         self.update_neighbor_info();
     }
 
+    /// Whether `node`, which could be from before the layout changed, is in this tree.
+    pub fn contains(&self, node: taffy::NodeId) -> bool {
+        self.neighbor_info.contains_key(&node)
+    }
+
+    /// How much of each split's space its first half gets, from the outside in and
+    /// the first half first.
+    pub fn split_ratios(&self) -> Vec<f32> {
+        fn rec(tree: &taffy::TaffyTree<NodeContext>, node: taffy::NodeId, ratios: &mut Vec<f32>) {
+            let children = tree.children(node).unwrap();
+            if let [first, second] = children[..] {
+                let [first, second] =
+                    [first, second].map(|child| tree.style(child).unwrap().flex_basis.value());
+                ratios.push(first / (first + second));
+            }
+            for child in children {
+                rec(tree, child, ratios);
+            }
+        }
+
+        let mut ratios = Vec::new();
+        rec(&self.taffy_tree, self.taffy_root_id, &mut ratios);
+        ratios
+    }
+
     fn update_neighbor_info(&mut self) {
         /// Returns (row_nodes_under_node, col_nodes_under_node).
         fn update_rec(

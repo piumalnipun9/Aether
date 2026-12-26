@@ -116,10 +116,13 @@ fn start_workspace_switch_animation(state: &mut State, output: &Output, to: &Wor
     let scale = output.current_scale().fractional_scale().into();
 
     // Snapshot what's shown now, bottom to top, before the new layout replaces it.
+    // Windows of a display next to this one can reach into it, by their shadows,
+    // but they stay where they are.
     let shown = state
         .pinnacle
         .space
         .elements_for_output(output)
+        .filter(|win| win.output(&state.pinnacle).is_none_or(|on| on == *output))
         .filter_map(|win| Some((win.clone(), state.pinnacle.space.element_location(win)?)))
         .collect::<Vec<_>>();
 

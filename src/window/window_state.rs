@@ -221,6 +221,12 @@ impl LayoutMode {
         self.current().is_maximized()
     }
 
+    /// Whether the window has a place in the layout, which it goes back to if it's
+    /// maximized or fullscreen now.
+    pub fn is_in_layout(&self) -> bool {
+        !self.base_mode.is_floating()
+    }
+
     pub fn set_floating(&mut self, floating: bool) {
         match floating {
             true => {
@@ -408,6 +414,8 @@ pub struct WindowElementState {
     pub move_animation: Option<crate::animation::MoveAnimation>,
     /// The size this window had when the layout last placed it, to animate resizes from.
     pub layout_size: Option<Size<i32, Logical>>,
+    /// Whether this window was floating when it was last placed.
+    pub placed_floating: bool,
     /// The compositor-drawn border.
     pub border: crate::render::border::Border,
     /// What identifies the blurred wallpaper behind this window.
@@ -593,7 +601,8 @@ impl Pinnacle {
                 let mut non_exclusive_geo = crate::shell::usable_zone(&output);
                 non_exclusive_geo.loc += output_geo.loc;
 
-                window.set_pending_geo(non_exclusive_geo.size, Some(non_exclusive_geo.loc));
+                let geo = super::maximized_geo(non_exclusive_geo);
+                window.set_pending_geo(geo.size, Some(geo.loc));
             }
             LayoutModeKind::Fullscreen => {
                 window.set_pending_geo(output_geo.size, Some(output_geo.loc));
@@ -682,6 +691,7 @@ impl WindowElementState {
             open_animation: Default::default(),
             move_animation: None,
             layout_size: None,
+            placed_floating: false,
             border: Default::default(),
             backdrop_id: smithay::backend::renderer::element::Id::new(),
         }

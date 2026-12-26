@@ -529,6 +529,17 @@ fn window_render_elements<R: PRenderer + AsGlesRenderer>(
             None => (0.0, 0.0, false),
         });
     let new_ws_offset = Point::<f64, Logical>::from((new_ws_offset, 0.0));
+    // Only this output's windows slide. Those of a display next to it can reach into it,
+    // by their shadows.
+    let own_workspaces = output.with_state(|state| state.workspaces.clone());
+    let slides = |win: &WindowElement| {
+        win.with_state(|state| {
+            state
+                .workspaces
+                .first()
+                .is_none_or(|workspace| own_workspaces.contains(workspace))
+        })
+    };
 
     let style = output.with_state(|state| state.window_style);
     let output_rect = space
@@ -554,7 +565,11 @@ fn window_render_elements<R: PRenderer + AsGlesRenderer>(
                     - output.current_location())
                 .to_f64()
                     + win.move_offset()
-                    + new_ws_offset;
+                    + if slides(win) {
+                        new_ws_offset
+                    } else {
+                        Point::default()
+                    };
                 let loc_f = loc;
                 let loc = loc.to_i32_round();
 
@@ -832,6 +847,19 @@ pub fn output_render_elements<R: PRenderer + AsGlesRenderer>(
             Rectangle::from_size(geo.size.to_physical_precise_round(scale)),
             CommitCounter::default(),
             [0.0, 0.0, 0.0, 0.0],
+            element::Kind::Unspecified,
+        )));
+    }
+
+    let cover_alpha = output.with_state(|state| state.reveal.cover_alpha());
+    if cover_alpha > 0.0
+        && let Some(geo) = space.output_geometry(output)
+    {
+        output_render_elements.push(OutputRenderElement::from(SolidColorRenderElement::new(
+            element::Id::new(),
+            Rectangle::from_size(geo.size.to_physical_precise_round(scale)),
+            CommitCounter::default(),
+            [0.0, 0.0, 0.0, cover_alpha],
             element::Kind::Unspecified,
         )));
     }

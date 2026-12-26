@@ -21,6 +21,7 @@ use crate::{
     state::{Pinnacle, State, WithState},
     workspace::Workspace,
     util::centered_loc,
+    window::WindowElement,
 };
 
 /// A unique identifier for an output.
@@ -82,6 +83,8 @@ pub struct OutputState {
     pub border_colors: crate::render::border::BorderColors,
     /// How windows look.
     pub window_style: crate::render::border::WindowStyle,
+    /// Whether what's on this output can be seen yet.
+    pub reveal: crate::animation::Reveal,
     /// How many more frames have to be drawn in full, for what isn't noticed as damage.
     pub full_redraws: u8,
 
@@ -122,6 +125,7 @@ impl Default for OutputState {
             workspace_switch: None,
             border_colors: Default::default(),
             window_style: Default::default(),
+            reveal: Default::default(),
             full_redraws: 0,
             bar: None,
             panel: None,
@@ -424,7 +428,135 @@ impl Pinnacle {
         );
 
         self.layout_state.remove_output(output);
+
+        self.shell.output_removed(output);
+        self.move_windows_off_output(output);
     }
+
+    /// Moves the windows of `removed`, which is gone, to the workspaces with the same
+    /// names on the focused output.
+    fn move_windows_off_output(&mut self, removed: &Output) {
+        let Some(target) = self.focused_output().cloned() else {
+            // They stay on their workspaces, which come back with the output.
+            return;
+        };
+
+        let old_workspaces = removed.with_state(|state| state.workspaces.clone());
+        let new_workspaces = target.with_state(|state| state.workspaces.clone());
+        let Some(shown) = target.with_state(|state| state.focused_workspaces().next().cloned())
+        else {
+            return;
+        };
+
+        let old_loc = removed.current_location();
+        let zone = crate::shell::usable_zone(&target);
+        let zone_loc = target.current_location() + zone.loc;
+
+        let mut moved = Vec::new();
+        for window in self.windows.iter() {
+            let old = window.with_state(|state| {
+                state
+                    .workspaces
+                    .iter()
+                    .find(|workspace| old_workspaces.contains(*workspace))
+                    .cloned()
+            });
+            let Some(old) = old else {
+                continue;
+            };
+            let new = new_workspaces
+                .iter()
+                .find(|workspace| workspace.name() == old.name())
+                .unwrap_or(&shown)
+                .clone();
+
+            // Floating windows stay in the same place of the screen, as far as they fit.
+            let size = window.geometry().size;
+            let floating_loc = window.with_state(|state| state.floating_loc()).map(|loc| {
+                let max = (zone.size - size).to_point();
+                let loc = loc - old_loc - zone.loc;
+                zone_loc + Point::new(loc.x.min(max.x).max(0), loc.y.min(max.y).max(0))
+            });
+
+            window.with_state_mut(|state| {
+                state.workspaces = std::iter::once(new.clone()).collect();
+                state.set_floating_loc(floating_loc);
+                state.layout_node = None;
+                state.move_animation = None;
+            });
+            moved.push((window.clone(), old, new));
+        }
+
+        for (window, ..) in &moved {
+            // The layout puts them back if their new workspace is showing.
+            self.space.unmap_elem(window);
+        }
+
+        debug!(windows = moved.len(), "Moved windows to {}", target.name());
+
+        self.displaced_windows
+            .entry(OutputName(removed.name()))
+            .or_default()
+            .extend(
+                moved
+                    .into_iter()
+                    .map(|(window, old, new)| DisplacedWindow { window, old, new }),
+            );
+
+        self.update_xwayland_stacking_order();
+        self.request_layout(&target);
+    }
+
+    /// Moves windows back to `output`, which was connected again with the workspaces it had.
+    ///
+    /// Ones that were moved to another workspace in the meantime stay there.
+    pub fn return_windows_to_output(&mut self, output: &Output) {
+        let Some(displaced) = self.displaced_windows.remove(&OutputName(output.name())) else {
+            return;
+        };
+        let workspaces = output.with_state(|state| state.workspaces.clone());
+        let mut left = IndexSet::new();
+
+        for DisplacedWindow { window, old, new } in displaced {
+            if !workspaces.contains(&old)
+                || !self.windows.contains(&window)
+                || !window.with_state(|state| state.workspaces.contains(&new))
+            {
+                continue;
+            }
+
+            let from = new.output(self);
+            let delta = from
+                .as_ref()
+                .map(|from| output.current_location() - from.current_location())
+                .unwrap_or_default();
+            window.with_state_mut(|state| {
+                state.workspaces = std::iter::once(old).collect();
+                let loc = state.floating_loc().map(|loc| loc + delta);
+                state.set_floating_loc(loc);
+                state.layout_node = None;
+                state.move_animation = None;
+            });
+            self.space.unmap_elem(&window);
+            left.extend(from);
+        }
+
+        self.update_xwayland_stacking_order();
+        for output in left {
+            self.request_layout(&output);
+        }
+        self.request_layout(output);
+    }
+}
+
+/// A window whose output was unplugged.
+#[derive(Debug)]
+pub struct DisplacedWindow {
+    pub window: WindowElement,
+    /// The workspace it was on.
+    old: Workspace,
+    /// The one it was moved to.
+    new: Workspace,
 }
 
 /// Attempts to retrieve a known mode for the given output with the provided width and height.
