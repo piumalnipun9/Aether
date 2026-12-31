@@ -9,13 +9,15 @@ mod about;
 
 use std::{
     cell::RefCell,
+    collections::hash_map::DefaultHasher,
     env, fs,
+    hash::{Hash, Hasher},
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::ExitCode,
     rc::Rc,
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::Duration,
 };
@@ -36,6 +38,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// The size of wallpapers when they're being chosen from.
 const THUMBNAIL_WIDTH: u32 = 480;
 const THUMBNAIL_HEIGHT: u32 = 270;
+/// How round their corners are, which is as much as their outline in the UI.
+const THUMBNAIL_RADIUS: f32 = THUMBNAIL_WIDTH as f32 * 0.06;
+/// How many wallpapers are opened at once. Large ones take a lot of memory.
+const THUMBNAIL_THREADS: usize = 3;
 
 /// The connection to the shell.
 struct Shell {
@@ -73,6 +79,13 @@ impl Shell {
     }
 }
 
+#[derive(Clone)]
+enum Thumbnail {
+    Loading,
+    Loaded(Image),
+    Failed,
+}
+
 /// The models the UI's lists show, and what's needed to keep them up to date.
 struct Lists {
     networks: Rc<VecModel<NetworkItem>>,
@@ -80,8 +93,8 @@ struct Lists {
     sinks: Rc<VecModel<SinkItem>>,
     outputs: Rc<VecModel<OutputItem>>,
     wallpapers: Rc<VecModel<WallpaperItem>>,
-    /// The ones found so far, sorted by path.
-    thumbnails: RefCell<Vec<(PathBuf, Image)>>,
+    /// The wallpapers there are, sorted by path.
+    thumbnails: RefCell<Vec<(PathBuf, Thumbnail)>>,
     current_wallpaper: RefCell<Option<PathBuf>>,
     /// Whether wallpapers were looked for.
     wallpapers_requested: RefCell<bool>,
@@ -97,7 +110,12 @@ impl Lists {
                 .iter()
                 .map(|(path, thumbnail)| WallpaperItem {
                     path: path.to_string_lossy().as_ref().into(),
-                    thumbnail: thumbnail.clone(),
+                    thumbnail: match thumbnail {
+                        Thumbnail::Loaded(image) => image.clone(),
+                        Thumbnail::Loading | Thumbnail::Failed => Image::default(),
+                    },
+                    loaded: matches!(thumbnail, Thumbnail::Loaded(_)),
+                    failed: matches!(thumbnail, Thumbnail::Failed),
                     active: Some(path) == current.as_ref(),
                 })
                 .collect(),
@@ -115,6 +133,44 @@ fn update_model<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T
             model.set_row_data(index, row);
         }
     }
+}
+
+/// Sizes the arrangement preview to fit all of `outputs`.
+fn show_arrangement(ui: &SettingsApp, outputs: &[aether_common::Output]) {
+    let left = outputs.iter().map(|o| o.x).min().unwrap_or_default();
+    let top = outputs.iter().map(|o| o.y).min().unwrap_or_default();
+    let right = outputs
+        .iter()
+        .map(|o| o.x + o.width)
+        .max()
+        .unwrap_or_default();
+    let bottom = outputs
+        .iter()
+        .map(|o| o.y + o.height)
+        .max()
+        .unwrap_or_default();
+    ui.set_arrangement(Arrangement {
+        left,
+        top,
+        width: right - left,
+        height: bottom - top,
+    });
+}
+
+/// The displays as the app shows them.
+fn shown_outputs(model: &VecModel<OutputItem>) -> Vec<aether_common::Output> {
+    model
+        .iter()
+        .map(|item| aether_common::Output {
+            name: item.name.to_string(),
+            resolution: item.resolution.to_string(),
+            scale: item.scale.into(),
+            x: item.x,
+            y: item.y,
+            width: item.width,
+            height: item.height,
+        })
+        .collect()
 }
 
 fn to_ui_page(page: Page) -> SettingsPage {
@@ -169,19 +225,71 @@ fn show_topics(query: &str, topics: &VecModel<TopicItem>) {
     );
 }
 
-/// A small version of the image at `path` for choosing it.
-fn thumbnail(path: &Path) -> Option<RgbaImage> {
-    let image = ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?
-        .decode()
-        .ok()?;
-    Some(
-        image
-            .resize_to_fill(THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT, FilterType::Triangle)
-            .into_rgba8(),
-    )
+/// A small version of the image at `path` for choosing it, which is kept in `cache_dir`.
+fn thumbnail(path: &Path, cache_dir: Option<&Path>) -> anyhow::Result<RgbaImage> {
+    let cached = cache_dir.and_then(|dir| Some(dir.join(cache_name(path)?)));
+    if let Some(cached) = &cached
+        && let Ok(image) = image::open(cached)
+        && (image.width(), image.height()) == (THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT)
+    {
+        return Ok(image.into_rgba8());
+    }
+
+    let mut thumbnail = ImageReader::open(path)?
+        .with_guessed_format()?
+        .decode()?
+        .resize_to_fill(THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT, FilterType::Triangle)
+        .into_rgba8();
+    round_corners(&mut thumbnail, THUMBNAIL_RADIUS);
+
+    if let Some(cached) = &cached
+        && let Err(err) = save(&thumbnail, cached)
+    {
+        // It's only slower the next time.
+        eprintln!("aether-settings: can't keep {}: {err:#}", cached.display());
+    }
+    Ok(thumbnail)
+}
+
+/// Writes `image` such that nobody sees half of it.
+fn save(image: &RgbaImage, path: &Path) -> anyhow::Result<()> {
+    let dir = path.parent().context("no directory")?;
+    fs::create_dir_all(dir)?;
+    let partial = path.with_extension(format!("{}.part", std::process::id()));
+    image.save_with_format(&partial, image::ImageFormat::Png)?;
+    fs::rename(partial, path)?;
+    Ok(())
+}
+
+/// The file name for the thumbnail of `path`, which is another one if the image changes.
+fn cache_name(path: &Path) -> Option<String> {
+    let metadata = fs::metadata(path).ok()?;
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    metadata.len().hash(&mut hasher);
+    metadata.modified().ok()?.hash(&mut hasher);
+    Some(format!("{:016x}.png", hasher.finish()))
+}
+
+fn cache_dir() -> Option<PathBuf> {
+    env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".cache")))
+        .map(|dir| dir.join("aether/thumbnails"))
+}
+
+/// Makes the corners of `image` transparent, because the software renderer can't clip them.
+fn round_corners(image: &mut RgbaImage, radius: f32) {
+    let (width, height) = (image.width() as f32, image.height() as f32);
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+        let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+        // How far it is past the center of the closest corner's circle.
+        let dx = (radius - x).max(x - (width - radius)).max(0.0);
+        let dy = (radius - y).max(y - (height - radius)).max(0.0);
+        let coverage = (radius - dx.hypot(dy) + 0.5).clamp(0.0, 1.0);
+        pixel.0[3] = (f32::from(pixel.0[3]) * coverage).round() as u8;
+    }
 }
 
 fn is_image(path: &Path) -> bool {
@@ -195,7 +303,7 @@ fn is_image(path: &Path) -> bool {
         })
 }
 
-/// Makes small versions of the wallpapers to choose from, and shows them as they get done.
+/// Shows the wallpapers to choose from right away, and small versions of them as they get done.
 fn find_wallpapers(ui: slint::Weak<SettingsApp>, lists: &Lists) {
     if lists.wallpapers_requested.replace(true) {
         return;
@@ -213,41 +321,68 @@ fn find_wallpapers(ui: slint::Weak<SettingsApp>, lists: &Lists) {
     dirs.sort();
     dirs.dedup();
 
-    thread::spawn(move || {
-        let paths = dirs
-            .iter()
-            .filter_map(|dir| fs::read_dir(dir).ok())
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| is_image(path));
+    let mut paths = dirs
+        .iter()
+        .filter_map(|dir| fs::read_dir(dir).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_image(path))
+        .collect::<Vec<_>>();
+    paths.sort();
 
-        for path in paths {
-            let Some(pixels) = thumbnail(&path) else {
-                continue;
-            };
-            let added = ui.upgrade_in_event_loop(move |_| {
-                LISTS.with_borrow(|lists| {
-                    let Some(lists) = lists else {
-                        return;
-                    };
-                    let image =
-                        Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-                            pixels.as_raw(),
-                            pixels.width(),
-                            pixels.height(),
-                        ));
-                    let mut thumbnails = lists.thumbnails.borrow_mut();
-                    let place = thumbnails.partition_point(|(other, _)| *other < path);
-                    thumbnails.insert(place, (path, image));
-                    drop(thumbnails);
-                    lists.show_wallpapers();
-                });
-            });
-            if added.is_err() {
-                return;
+    *lists.thumbnails.borrow_mut() = paths
+        .iter()
+        .map(|path| (path.clone(), Thumbnail::Loading))
+        .collect();
+    lists.show_wallpapers();
+
+    let cache_dir = cache_dir();
+    let queue = Arc::new(Mutex::new(paths.into_iter()));
+    for _ in 0..THUMBNAIL_THREADS {
+        let ui = ui.clone();
+        let queue = queue.clone();
+        let cache_dir = cache_dir.clone();
+        thread::spawn(move || {
+            loop {
+                let Some(path) = queue.lock().ok().and_then(|mut queue| queue.next()) else {
+                    return;
+                };
+                let pixels = thumbnail(&path, cache_dir.as_deref())
+                    .inspect_err(|err| {
+                        eprintln!("aether-settings: can't open {}: {err:#}", path.display());
+                    })
+                    .ok();
+                let shown = ui.upgrade_in_event_loop(move |_| show_thumbnail(&path, pixels));
+                if shown.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// Shows the small version of the wallpaper at `path`, or that there's none.
+fn show_thumbnail(path: &Path, pixels: Option<RgbaImage>) {
+    LISTS.with_borrow(|lists| {
+        let Some(lists) = lists else {
+            return;
+        };
+        let thumbnail = pixels.map_or(Thumbnail::Failed, |pixels| {
+            Thumbnail::Loaded(Image::from_rgba8(
+                SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                    pixels.as_raw(),
+                    pixels.width(),
+                    pixels.height(),
+                ),
+            ))
+        });
+        for (other, shown) in lists.thumbnails.borrow_mut().iter_mut() {
+            if other == path {
+                *shown = thumbnail.clone();
             }
         }
+        lists.show_wallpapers();
     });
 }
 
@@ -319,9 +454,14 @@ fn apply_snapshot(
                 name: output.name.as_str().into(),
                 resolution: output.resolution.as_str().into(),
                 scale: output.scale as f32,
+                x: output.x,
+                y: output.y,
+                width: output.width,
+                height: output.height,
             })
             .collect(),
     );
+    show_arrangement(ui, &snapshot.outputs);
     update_model(
         &lists.networks,
         snapshot
@@ -334,6 +474,7 @@ fn apply_snapshot(
                 active: network.active,
                 known: network.known,
                 connecting: network.connecting,
+                in_range: network.in_range,
             })
             .collect(),
     );
@@ -366,8 +507,10 @@ fn apply_snapshot(
             .collect(),
     );
 
-    *lists.current_wallpaper.borrow_mut() = snapshot.wallpaper;
-    lists.show_wallpapers();
+    if *lists.current_wallpaper.borrow() != snapshot.wallpaper {
+        *lists.current_wallpaper.borrow_mut() = snapshot.wallpaper;
+        lists.show_wallpapers();
+    }
 
     if let Some(page) = snapshot.page {
         open_page(ui, lists, requests, page);
@@ -514,6 +657,7 @@ fn run() -> anyhow::Result<()> {
     ui.on_network_clicked(send_text(|ssid| Request::ClickNetwork { ssid }));
     ui.on_network_forgotten(send_text(|ssid| Request::ForgetWifi { ssid }));
     ui.on_bluetooth_clicked(send_text(|id| Request::ClickBluetooth { id }));
+    ui.on_bluetooth_forgotten(send_text(|id| Request::ForgetBluetooth { id }));
     ui.on_sink_chosen(send_text(Request::SetSink));
     ui.on_brightness_changed(send_percent(Request::SetBrightness));
     ui.on_volume_changed(send_percent(Request::SetVolume));
@@ -533,6 +677,36 @@ fn run() -> anyhow::Result<()> {
                 output: output.into(),
                 scale,
             });
+        }
+    });
+    ui.on_display_moved({
+        let requests = requests.clone();
+        let lists = lists.clone();
+        let ui_handle = ui.as_weak();
+        move |name, x, y| {
+            let Some(ui) = ui_handle.upgrade() else {
+                return;
+            };
+            let mut outputs = shown_outputs(&lists.outputs);
+            let positions = aether_common::displays::arrange(&outputs, &name, x, y);
+
+            // Show it right away instead of when the compositor says it's done.
+            for output in &mut outputs {
+                if let Some(position) = positions.iter().find(|p| p.name == output.name) {
+                    output.x = position.x;
+                    output.y = position.y;
+                }
+            }
+            for (index, output) in outputs.iter().enumerate() {
+                if let Some(mut item) = lists.outputs.row_data(index) {
+                    item.x = output.x;
+                    item.y = output.y;
+                    lists.outputs.set_row_data(index, item);
+                }
+            }
+            show_arrangement(&ui, &outputs);
+
+            let _ = requests.send(Request::ArrangeDisplays(positions));
         }
     });
     ui.on_wallpaper_chosen({
@@ -579,5 +753,40 @@ fn main() -> ExitCode {
             eprintln!("aether-settings: {err:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corners_are_round() {
+        let mut image = RgbaImage::from_pixel(100, 60, image::Rgba([9, 9, 9, 255]));
+        round_corners(&mut image, 10.0);
+        for (x, y) in [(0, 0), (99, 0), (0, 59), (99, 59)] {
+            assert_eq!(image.get_pixel(x, y).0[3], 0);
+        }
+        for (x, y) in [(50, 0), (0, 30), (99, 30), (50, 59), (10, 10)] {
+            assert_eq!(image.get_pixel(x, y).0[3], 255);
+        }
+    }
+
+    #[test]
+    fn thumbnails_are_kept() {
+        let dir = env::temp_dir().join(format!("aether-thumbnails-{}", std::process::id()));
+        let cache = dir.join("cache");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wallpaper.png");
+        RgbaImage::from_pixel(960, 600, image::Rgba([1, 2, 3, 255]))
+            .save(&path)
+            .unwrap();
+
+        let made = thumbnail(&path, Some(&cache)).unwrap();
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+        assert_eq!(thumbnail(&path, Some(&cache)).unwrap(), made);
+        assert!(thumbnail(&dir.join("missing.png"), Some(&cache)).is_err());
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

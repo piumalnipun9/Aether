@@ -553,8 +553,8 @@ impl State {
             return;
         };
 
-        let should_layout =
-            !win.is_x11_override_redirect() && win.with_state(|state| state.layout_mode.is_tiled());
+        let should_layout = !win.is_x11_override_redirect()
+            && win.with_state(|state| state.layout_mode.is_in_layout());
 
         let output = win.output(&self.pinnacle);
 

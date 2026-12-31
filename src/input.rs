@@ -49,6 +49,7 @@ use smithay::{
 };
 use tracing::{error, info};
 
+use crate::shell::BTN_LEFT;
 use crate::state::State;
 
 #[derive(Default, Debug)]
@@ -199,6 +200,7 @@ impl Pinnacle {
         // - All windows down to the bottom-most fullscreen window (this mimics Awesome)
         // - The shell's bar
         // - Top layer surfaces
+        // - The edges of the rest of the windows, which only take input
         // - The rest of the windows
         // - Bottom and background layer surfaces
 
@@ -248,6 +250,7 @@ impl Pinnacle {
                 WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
             )
         })
+        .or_else(|| self.window_edge_under(point, &windows[fullscreen_and_up_split_at..]))
         .or_else(|| {
             window_under(
                 &windows[fullscreen_and_up_split_at..],
@@ -281,8 +284,13 @@ impl Pinnacle {
             return;
         }
 
-        let old_focused_win = last_focus.and_then(|foc| foc.window_for(self));
-        let new_focused_win = current_focus.as_ref().and_then(|foc| foc.window_for(self));
+        // The gap between windows belongs to both of them, so being there isn't being in either.
+        let window_for = |focus: &PointerFocusTarget| match focus {
+            PointerFocusTarget::Edge(..) => None,
+            focus => focus.window_for(self),
+        };
+        let old_focused_win = last_focus.and_then(window_for);
+        let new_focused_win = current_focus.as_ref().and_then(window_for);
 
         if old_focused_win != new_focused_win {
             if let Some(old) = old_focused_win {
@@ -622,6 +630,18 @@ impl State {
                     .expect("failed to restart config");
                 return;
             }
+        }
+
+        // The grab that this starts takes it from here, and gets the button too.
+        if button_state == ButtonState::Pressed
+            && button == BTN_LEFT
+            && !pointer.is_grabbed()
+            && let Some((PointerFocusTarget::Edge(window, edge), _)) =
+                self.pinnacle.pointer_contents.focus_under.clone()
+            && let Some(surface) = window.wl_surface()
+        {
+            let seat = self.pinnacle.seat.clone();
+            self.resize_request_server(&surface, &seat, serial, edge, button);
         }
 
         if button_state == ButtonState::Pressed {

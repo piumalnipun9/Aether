@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "aether-common",
+    "aether-portal",
     "aether-settings",
     "pinnacle-api-defs",
     "api/rust",

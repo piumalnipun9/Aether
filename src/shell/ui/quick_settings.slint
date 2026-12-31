@@ -40,6 +40,7 @@ export struct NetworkItem {
     active: bool,
     known: bool,
     connecting: bool,
+    in-range: bool,
 }
 
 export struct BluetoothItem {
@@ -466,8 +467,13 @@ export component Row {
     in property <bool> active;
     // An icon at the end of the row, which is a button of its own.
     in property <string> end-icon;
+    // Says what that button does, instead of the icon.
+    in property <string> end-text;
+    property <length> end-width: end-text != "" ? 76px : end-icon != "" ? 36px : 0px;
     callback clicked();
     callback end-clicked();
+    // A right click anywhere on the row.
+    callback secondary-clicked();
 
     height: Sizes.row-height;
 
@@ -489,6 +495,11 @@ export component Row {
         clicked => {
             root.clicked();
         }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                root.secondary-clicked();
+            }
+        }
     }
 
     Icon {
@@ -501,7 +512,7 @@ export component Row {
 
     VerticalLayout {
         x: 52px;
-        width: parent.width - self.x - (end-icon != "" ? 56px : 14px);
+        width: parent.width - self.x - (end-width > 0px ? end-width + 20px : 14px);
         alignment: center;
 
         Text {
@@ -520,15 +531,25 @@ export component Row {
         }
     }
 
-    if end-icon != "": Rectangle {
+    if end-width > 0px: Rectangle {
         x: parent.width - self.width - 8px;
         y: (parent.height - self.height) / 2;
-        width: 36px;
+        width: end-width;
         height: 36px;
         border-radius: self.height / 2;
-        background: end-touch.has-hover ? Theme.on-surface.with-alpha(0.16) : transparent;
+        background: (active ? Theme.on-primary : Theme.on-surface).with-alpha(
+            end-touch.has-hover ? 0.2 : end-text != "" ? 0.1 : 0);
 
-        Icon {
+        if end-text != "": Text {
+            text: end-text;
+            font-size: 13px;
+            font-weight: 600;
+            color: active ? Theme.on-primary : Theme.on-surface;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        if end-text == "": Icon {
             x: 8px;
             y: 8px;
             size: 20px;
@@ -539,6 +560,11 @@ export component Row {
         end-touch := TouchArea {
             clicked => {
                 root.end-clicked();
+            }
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                    root.secondary-clicked();
+                }
             }
         }
     }
@@ -554,70 +580,166 @@ export component Section inherits Text {
 }
 
 // Asks for a Wi-Fi network's password.
+//
+// This doesn't belong in the row of its network, because rows are made anew when the list
+// changes, and what was typed would go with them.
 export component PasswordPrompt {
     in property <string> ssid;
     callback submit(string);
+    callback cancelled();
 
-    height: 52px;
+    property <bool> shown;
+    property <bool> valid: input.text.character-count >= 8;
+
+    height: 124px;
 
     public function focus-input() {
         input.focus();
     }
 
+    // Another network has another password.
+    changed ssid => {
+        input.text = "";
+        input.focus();
+    }
+
+    Text {
+        x: 14px;
+        y: 0;
+        width: parent.width - 28px;
+        height: 28px;
+        text: "Password for \{ssid}";
+        font-size: 13px;
+        font-weight: 600;
+        color: Theme.on-surface;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
     Rectangle {
         x: 0;
-        y: 2px;
-        width: parent.width - 96px;
-        height: parent.height - 4px;
+        y: 30px;
+        width: parent.width;
+        height: 44px;
         border-radius: 16px;
         background: Theme.on-surface.with-alpha(0.1);
         border-width: 1px;
         border-color: input.has-focus ? Theme.accent : Theme.on-surface.with-alpha(0.2);
 
-        input := TextInput {
+        Rectangle {
             x: 14px;
-            width: parent.width - 28px;
-            input-type: InputType.password;
-            font-size: 13px;
-            color: Theme.on-surface;
-            vertical-alignment: center;
-            single-line: true;
-            accepted => {
-                root.submit(self.text);
+            width: parent.width - 84px;
+            clip: true;
+
+            input := TextInput {
+                width: parent.width;
+                height: parent.height;
+                input-type: shown ? InputType.text : InputType.password;
+                font-size: 13px;
+                color: Theme.on-surface;
+                vertical-alignment: center;
+                single-line: true;
+                accepted => {
+                    if valid {
+                        root.submit(self.text);
+                    }
+                }
             }
         }
 
         if input.text == "": Text {
             x: 14px;
-            text: "Password";
+            text: "At least 8 characters";
             font-size: 13px;
             color: Theme.on-surface-variant;
             vertical-alignment: center;
         }
-    }
-
-    Rectangle {
-        x: parent.width - 88px;
-        y: 2px;
-        width: 88px;
-        height: parent.height - 4px;
-        border-radius: self.height / 2;
-        background: input.text.character-count >= 8
-            ? Theme.accent
-            : Theme.on-surface.with-alpha(0.14);
 
         Text {
-            text: "Connect";
+            x: parent.width - 62px;
+            width: 52px;
+            height: parent.height;
+            text: shown ? "Hide" : "Show";
             font-size: 13px;
             font-weight: 600;
-            color: input.text.character-count >= 8 ? Theme.on-primary : Theme.on-surface-variant;
+            color: Theme.accent;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+
+            TouchArea {
+                clicked => {
+                    shown = !shown;
+                    input.focus();
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        y: 80px;
+        height: 36px;
+        alignment: end;
+        spacing: 8px;
+
+        TextButton {
+            text: "Cancel";
+            filled: false;
+            clicked => {
+                root.cancelled();
+            }
         }
 
-        TouchArea {
+        TextButton {
+            text: "Connect";
+            filled: valid;
             clicked => {
-                if input.text.character-count >= 8 {
+                if valid {
                     root.submit(input.text);
                 }
+            }
+        }
+    }
+}
+
+// Asks whether to really forget a network or device.
+export component ForgetPrompt {
+    in property <string> name;
+    callback confirmed();
+    callback cancelled();
+
+    height: 76px;
+
+    Text {
+        x: 14px;
+        y: 0;
+        width: parent.width - 28px;
+        height: 28px;
+        text: "Forget \{name}?";
+        font-size: 13px;
+        font-weight: 600;
+        color: Theme.on-surface;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    HorizontalLayout {
+        y: 32px;
+        height: 36px;
+        alignment: end;
+        spacing: 8px;
+
+        TextButton {
+            text: "Cancel";
+            filled: false;
+            clicked => {
+                root.cancelled();
+            }
+        }
+
+        TextButton {
+            text: "Forget";
+            clicked => {
+                root.confirmed();
             }
         }
     }
@@ -672,6 +794,7 @@ export component QuickSettings inherits Window {
     callback password-entered(string, string);
     callback bluetooth-toggled();
     callback bluetooth-clicked(string);
+    callback bluetooth-forgotten(string);
     callback sink-chosen(string);
     callback mic-toggled();
     callback suspend();
@@ -710,7 +833,12 @@ export component QuickSettings inherits Window {
     // What's above the lists in the dialogs. Only the power menu has a heading.
     property <length> dialog-top: page == Page.power ? 80px : error != "" ? 28px : 0px;
     property <bool> has-switch: page == Page.wifi || page == Page.bluetooth;
-    property <length> list-top: dialog-top + (has-switch ? 52px : 0px);
+    property <length> prompt-height:
+        page == Page.wifi && prompt-ssid != "" ? 124px
+        : (page == Page.wifi && forget-ssid != "")
+            || (page == Page.bluetooth && forget-device != "") ? 76px
+        : 0px;
+    property <length> list-top: dialog-top + (has-switch ? 52px : 0px) + prompt-height;
     property <int> list-rows: max(
         page == Page.wifi ? networks.length
             : page == Page.bluetooth ? (bluetooth-enabled ? bluetooth-devices.length : 1)
@@ -719,7 +847,9 @@ export component QuickSettings inherits Window {
     property <length> list-height: min(
         list-rows * Sizes.row-height
             + (page == Page.bluetooth && bluetooth-enabled ? 56px : 0px)
-            + (page == Page.wifi && prompt-ssid != "" ? 52px : 0px),
+            // The heading above the ones out of range, which are last.
+            + (page == Page.wifi && networks.length > 0 && !networks[networks.length - 1].in-range
+                ? 28px : 0px),
         Sizes.row-height * 5);
     property <length> tiles-page-height:
         Sizes.header-height + 8px + sliders-height + grid-height + 6px + Sizes.footer-height;
@@ -736,6 +866,9 @@ export component QuickSettings inherits Window {
     property <string> prompt-ssid;
     // The network that one more click forgets.
     property <string> forget-ssid;
+    // The Bluetooth device to forget, and its name.
+    property <string> forget-device;
+    property <string> forget-device-name;
 
     // Which page of tiles is showing.
     property <int> tile-page;
@@ -777,6 +910,9 @@ export component QuickSettings inherits Window {
         if network.active {
             return "Connected, \{signal-text(network.bars)}";
         }
+        if !network.in-range {
+            return "Saved";
+        }
         if network.known {
             return "Saved, \{signal-text(network.bars)}";
         }
@@ -809,6 +945,7 @@ export component QuickSettings inherits Window {
     function close-dialog() {
         prompt-ssid = "";
         forget-ssid = "";
+        forget-device = "";
         root.page-changed(Page.tiles);
     }
 
@@ -1163,6 +1300,51 @@ export component QuickSettings inherits Window {
                 }
             }
 
+            if page == Page.wifi && prompt-ssid != "": PasswordPrompt {
+                x: 0;
+                y: dialog-top + 52px;
+                width: parent.width;
+                ssid: prompt-ssid;
+                init => {
+                    self.focus-input();
+                }
+                submit(password) => {
+                    root.password-entered(prompt-ssid, password);
+                    prompt-ssid = "";
+                }
+                cancelled => {
+                    prompt-ssid = "";
+                }
+            }
+
+            if page == Page.wifi && forget-ssid != "": ForgetPrompt {
+                x: 0;
+                y: dialog-top + 52px;
+                width: parent.width;
+                name: forget-ssid;
+                confirmed => {
+                    root.network-forgotten(forget-ssid);
+                    forget-ssid = "";
+                }
+                cancelled => {
+                    forget-ssid = "";
+                }
+            }
+
+            if page == Page.bluetooth && forget-device != "": ForgetPrompt {
+                x: 0;
+                y: dialog-top + 52px;
+                width: parent.width;
+                name: forget-device-name;
+                confirmed => {
+                    root.bluetooth-forgotten(forget-device);
+                    forget-device = "";
+                }
+                cancelled => {
+                    forget-device = "";
+                }
+            }
+
             Flickable {
                 x: 0;
                 y: list-top;
@@ -1173,7 +1355,8 @@ export component QuickSettings inherits Window {
                 VerticalLayout {
                     alignment: start;
 
-                    if page == Page.wifi && wifi-enabled && networks.length == 0: Row {
+                    if page == Page.wifi && wifi-enabled
+                        && (networks.length == 0 || !networks[0].in-range): Row {
                         icon: Icons.wifi;
                         title: "Looking for networks…";
                     }
@@ -1184,7 +1367,12 @@ export component QuickSettings inherits Window {
                     }
 
                     if page == Page.wifi: VerticalLayout {
-                        for network in networks: VerticalLayout {
+                        for network[index] in networks: VerticalLayout {
+                            if !network.in-range && (index == 0 || networks[index - 1].in-range): Section {
+                                x: 16px;
+                                text: "Saved, out of range";
+                            }
+
                             Row {
                                 icon: network.bars >= 3
                                     ? Icons.wifi
@@ -1192,11 +1380,16 @@ export component QuickSettings inherits Window {
                                 title: network.ssid;
                                 subtitle: network-subtitle(network);
                                 active: network.active;
-                                // Forgetting takes a second click, and a check mark shows that.
-                                end-icon: network.known
-                                    ? forget-ssid == network.ssid ? Icons.check : Icons.close
-                                    : network.secured ? Icons.lock : "";
+                                end-icon: network.secured && !network.known ? Icons.lock : "";
+                                end-text: network.known ? "Forget" : "";
+                                secondary-clicked => {
+                                    self.end-clicked();
+                                }
                                 clicked => {
+                                    if !network.in-range {
+                                        self.end-clicked();
+                                        return;
+                                    }
                                     forget-ssid = "";
                                     if network.secured && !network.known && !network.active {
                                         prompt-ssid = prompt-ssid == network.ssid
@@ -1209,26 +1402,12 @@ export component QuickSettings inherits Window {
                                 }
                                 end-clicked => {
                                     if network.known {
-                                        if forget-ssid == network.ssid {
-                                            forget-ssid = "";
-                                            root.network-forgotten(network.ssid);
-                                        } else {
-                                            forget-ssid = network.ssid;
-                                        }
+                                        prompt-ssid = "";
+                                        forget-ssid = network.ssid;
                                     }
                                 }
                             }
 
-                            if prompt-ssid == network.ssid: PasswordPrompt {
-                                ssid: network.ssid;
-                                init => {
-                                    self.focus-input();
-                                }
-                                submit(password) => {
-                                    root.password-entered(network.ssid, password);
-                                    prompt-ssid = "";
-                                }
-                            }
                         }
                     }
 
@@ -1260,12 +1439,16 @@ export component QuickSettings inherits Window {
                                 title: device.name;
                                 subtitle: device-subtitle(device);
                                 active: device.connected;
-                                end-icon: device.paired ? Icons.settings : "";
+                                end-text: device.paired ? "Forget" : "";
+                                secondary-clicked => {
+                                    self.end-clicked();
+                                }
                                 clicked => {
                                     root.bluetooth-clicked(device.id);
                                 }
                                 end-clicked => {
-                                    root.settings-opened(Page.bluetooth);
+                                    forget-device-name = device.name;
+                                    forget-device = device.id;
                                 }
                             }
                         }

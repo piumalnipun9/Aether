@@ -74,7 +74,7 @@ impl XdgShellHandler for State {
             return;
         };
 
-        let is_tiled = window.with_state(|state| state.layout_mode.is_tiled());
+        let in_layout = window.with_state(|state| state.layout_mode.is_in_layout());
 
         let output = window.output(&self.pinnacle);
 
@@ -91,7 +91,7 @@ impl XdgShellHandler for State {
         self.pinnacle.remove_window(&window, false);
 
         if let Some(output) = output {
-            if is_tiled {
+            if in_layout {
                 self.pinnacle.request_layout(&output);
             }
 

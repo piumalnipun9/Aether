@@ -48,6 +48,30 @@ pub struct Battery {
     pub charging: bool,
 }
 
+/// Battery levels that are warned about, from the first to the last.
+pub const BATTERY_WARNINGS: [u8; 4] = [20, 15, 10, 5];
+
+/// The battery warning that `battery` calls for, if any, given the lowest one already
+/// given since it was last plugged in. Updates that, which plugging in clears.
+pub fn battery_warning(battery: Option<Battery>, warned: &mut Option<u8>) -> Option<u8> {
+    let battery = battery?;
+    if battery.charging {
+        *warned = None;
+        return None;
+    }
+
+    // Only the lowest level reached matters, so starting at 12% warns about 15% once.
+    let level = BATTERY_WARNINGS
+        .into_iter()
+        .filter(|level| battery.percent <= *level)
+        .last()?;
+    if warned.is_some_and(|warned| warned <= level) {
+        return None;
+    }
+    *warned = Some(level);
+    Some(level)
+}
+
 /// CPU time counters, in ticks since boot.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct CpuTimes {
@@ -372,5 +396,30 @@ mod tests {
             Some(150)
         );
         assert_eq!(parse_volume("Failed to get sink"), None);
+    }
+
+    #[test]
+    fn battery_warnings() {
+        let on_battery = |percent| Some(Battery { percent, charging: false });
+        let mut warned = None;
+
+        assert_eq!(battery_warning(on_battery(50), &mut warned), None);
+        assert_eq!(battery_warning(on_battery(20), &mut warned), Some(20));
+        assert_eq!(battery_warning(on_battery(19), &mut warned), None);
+        assert_eq!(battery_warning(on_battery(15), &mut warned), Some(15));
+        assert_eq!(battery_warning(on_battery(9), &mut warned), Some(10));
+        assert_eq!(battery_warning(on_battery(6), &mut warned), None);
+        assert_eq!(battery_warning(on_battery(5), &mut warned), Some(5));
+        assert_eq!(battery_warning(on_battery(1), &mut warned), None);
+
+        // Plugging in starts over.
+        let charging = Some(Battery { percent: 4, charging: true });
+        assert_eq!(battery_warning(charging, &mut warned), None);
+        assert_eq!(warned, None);
+        assert_eq!(battery_warning(on_battery(12), &mut warned), Some(15));
+        assert_eq!(battery_warning(on_battery(13), &mut warned), None);
+
+        // No battery, no warnings.
+        assert_eq!(battery_warning(None, &mut warned), None);
     }
 }

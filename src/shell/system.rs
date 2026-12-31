@@ -87,7 +87,7 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a new Wi-Fi connection gets to start connecting.
 const CONNECT_GRACE: Duration = Duration::from_secs(3);
 
-/// A Wi-Fi network in range.
+/// A Wi-Fi network that's in range or saved.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Network {
     pub ssid: String,
@@ -96,6 +96,7 @@ pub struct Network {
     pub active: bool,
     pub known: bool,
     pub connecting: bool,
+    pub in_range: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -186,6 +187,10 @@ pub enum Command {
     SetBluetooth(bool),
     /// Connects a device, or disconnects it if it's connected.
     ClickBluetooth {
+        id: String,
+    },
+    /// Unpairs a device.
+    ForgetBluetooth {
         id: String,
     },
     SetAirplane(bool),
@@ -324,6 +329,8 @@ struct Worker {
     error: Option<String>,
     bluetooth: Arc<Mutex<BluetoothProgress>>,
     last_scan: Option<Instant>,
+    /// The order networks were last shown in, so that they don't move around.
+    network_order: Vec<String>,
 }
 
 impl Worker {
@@ -366,6 +373,7 @@ impl Worker {
             error: None,
             bluetooth: Default::default(),
             last_scan: None,
+            network_order: Vec::new(),
         }
     }
 
@@ -500,22 +508,37 @@ impl Worker {
             .ok_or(zbus::Error::Unsupported)
     }
 
-    /// The saved connection of each SSID.
-    fn saved_networks(&self) -> zbus::Result<HashMap<Vec<u8>, OwnedObjectPath>> {
+    /// The saved connections of each SSID, which can have more than one, last used first.
+    fn saved_networks(&self) -> zbus::Result<HashMap<Vec<u8>, Vec<OwnedObjectPath>>> {
         let bus = self.bus.as_ref().ok_or(zbus::Error::Unsupported)?;
         let settings = proxy(bus, NM, format!("{NM_PATH}/Settings").as_str(), NM_SETTINGS)?;
         let connections: Vec<OwnedObjectPath> = settings.call("ListConnections", &())?;
 
-        Ok(connections
+        let mut saved = connections
             .into_iter()
             .filter_map(|path| {
                 let connection = proxy(bus, NM, path.as_str(), NM_CONNECTION).ok()?;
                 let settings: HashMap<String, HashMap<String, OwnedValue>> =
                     connection.call("GetSettings", &()).ok()?;
                 let ssid = settings.get("802-11-wireless")?.get("ssid")?;
-                Some((Vec::<u8>::try_from(ssid.try_clone().ok()?).ok()?, path))
+                let used = settings
+                    .get("connection")
+                    .and_then(|connection| u64::try_from(connection.get("timestamp")?).ok())
+                    .unwrap_or_default();
+                Some((
+                    used,
+                    Vec::<u8>::try_from(ssid.try_clone().ok()?).ok()?,
+                    path,
+                ))
             })
-            .collect())
+            .collect::<Vec<_>>();
+        saved.sort_by_key(|(used, ..)| std::cmp::Reverse(*used));
+
+        let mut networks = HashMap::<_, Vec<_>>::new();
+        for (_, ssid, path) in saved {
+            networks.entry(ssid).or_default().push(path);
+        }
+        Ok(networks)
     }
 
     fn read_networks(&self) -> zbus::Result<Vec<Network>> {
@@ -550,6 +573,7 @@ impl Worker {
                 active: is_active && state == NM_STATE_ACTIVATED,
                 known: saved.contains_key(&ssid),
                 connecting: is_active && (NM_STATE_PREPARE..NM_STATE_ACTIVATED).contains(&state),
+                in_range: true,
             };
 
             match networks.iter_mut().find(|n| n.ssid == network.ssid) {
@@ -562,7 +586,23 @@ impl Worker {
             }
         }
 
-        sort_networks(&mut networks);
+        // The rest of the saved ones, so that they can be forgotten from anywhere.
+        for ssid in saved.keys() {
+            let ssid = String::from_utf8_lossy(ssid).into_owned();
+            if !ssid.is_empty() && !networks.iter().any(|n| n.ssid == ssid) {
+                networks.push(Network {
+                    ssid,
+                    strength: 0,
+                    secured: false,
+                    active: false,
+                    known: true,
+                    connecting: false,
+                    in_range: false,
+                });
+            }
+        }
+
+        sort_networks(&mut networks, &self.network_order);
         Ok(networks)
     }
 
@@ -588,7 +628,11 @@ impl Worker {
             return proxy(bus, NM, device.as_str(), NM_DEVICE)?.call("Disconnect", &());
         }
 
-        match self.saved_networks()?.get(ssid.as_bytes()) {
+        match self
+            .saved_networks()?
+            .get(ssid.as_bytes())
+            .and_then(|connections| connections.first())
+        {
             Some(connection) => self
                 .nm()?
                 .call::<_, _, OwnedObjectPath>(
@@ -899,6 +943,7 @@ impl Worker {
                 }
                 if watching == Watching::Wifi {
                     self.last_scan = None;
+                    self.network_order.clear();
                 }
                 self.watching = watching;
                 self.error = None;
@@ -912,13 +957,25 @@ impl Worker {
             Command::ConnectWifi { ssid, password } => self.connect_new(&ssid, Some(password)),
             Command::ForgetWifi { ssid } => {
                 let bus = self.bus.as_ref().ok_or(zbus::Error::Unsupported)?;
-                match self.saved_networks()?.get(ssid.as_bytes()) {
-                    Some(path) => proxy(bus, NM, path.as_str(), NM_CONNECTION)?.call("Delete", &()),
-                    None => Ok(()),
+                // Leaving any behind would have the network still be known.
+                for path in self
+                    .saved_networks()?
+                    .remove(ssid.as_bytes())
+                    .unwrap_or_default()
+                {
+                    proxy(bus, NM, path.as_str(), NM_CONNECTION)?
+                        .call::<_, _, ()>("Delete", &())?;
                 }
+                Ok(())
             }
             Command::SetBluetooth(enabled) => self.set_bluetooth(enabled),
             Command::ClickBluetooth { id } => self.click_bluetooth(id),
+            Command::ForgetBluetooth { id } => {
+                let bus = self.bus.as_ref().ok_or(zbus::Error::Unsupported)?;
+                let device = ObjectPath::try_from(id.as_str())?;
+                let adapter = self.adapter()?;
+                proxy(bus, BLUEZ, adapter.as_str(), BLUEZ_ADAPTER)?.call("RemoveDevice", &(device,))
+            }
             Command::SetAirplane(enabled) => {
                 self.nm()?.set_property("WirelessEnabled", !enabled)?;
                 self.set_bluetooth(!enabled)
@@ -1036,7 +1093,9 @@ impl Worker {
             wifi_enabled,
             wifi_name: self.read_wifi_name().ok(),
             networks: if watching == Watching::Wifi {
-                self.read_networks().unwrap_or_default()
+                let networks = self.read_networks().unwrap_or_default();
+                self.network_order = networks.iter().map(|n| n.ssid.clone()).collect();
+                networks
             } else {
                 Vec::new()
             },
@@ -1069,13 +1128,26 @@ impl Worker {
     }
 }
 
-/// Connected and saved networks first, then the strongest ones.
-fn sort_networks(networks: &mut [Network]) {
-    networks.sort_by_key(|network| {
+/// Connected and saved networks first, then the strongest ones, then those out of range
+/// by name.
+///
+/// Signals change all the time, so networks that were already shown stay in the
+/// `previous` order, with new ones after them.
+fn sort_networks(networks: &mut [Network], previous: &[String]) {
+    networks.sort_by_cached_key(|network| {
+        if !network.in_range {
+            return (true, true, true, 0, std::cmp::Reverse(0), network.ssid.to_lowercase());
+        }
         (
+            false,
             !(network.active || network.connecting),
             !network.known,
+            previous
+                .iter()
+                .position(|ssid| *ssid == network.ssid)
+                .unwrap_or(usize::MAX),
             std::cmp::Reverse(network.strength),
+            String::new(),
         )
     });
 }
@@ -1334,16 +1406,23 @@ mod tests {
             active,
             known,
             connecting: false,
+            in_range: true,
+        };
+        let away = |ssid: &str| Network {
+            in_range: false,
+            ..network(ssid, 0, true, false)
         };
         let mut networks = [
+            away("home"),
+            away("Cafe"),
             network("strong", 90, false, false),
             network("saved", 20, true, false),
             network("active", 10, true, true),
             network("weak", 30, false, false),
         ];
-        sort_networks(&mut networks);
+        sort_networks(&mut networks, &[]);
         let names = networks.iter().map(|n| n.ssid.as_str()).collect::<Vec<_>>();
-        assert_eq!(names, ["active", "saved", "strong", "weak"]);
+        assert_eq!(names, ["active", "saved", "strong", "weak", "Cafe", "home"]);
     }
 
     #[test]

@@ -20,6 +20,7 @@ mod apps;
 mod calendar;
 mod capture;
 mod clock;
+mod displays;
 mod folder_icons;
 mod ipc;
 mod launcher;
@@ -27,6 +28,7 @@ mod notifications;
 mod quick_settings;
 mod screenshot;
 mod search;
+mod session;
 mod status;
 mod system;
 mod theme_export;
@@ -34,7 +36,7 @@ mod wallpaper;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     convert::Infallible,
     fs,
     os::unix::process::CommandExt,
@@ -74,7 +76,10 @@ use smithay::{
     desktop::{Space, layer_map_for_output},
     input::keyboard::{KeysymHandle, ModifiersState, keysyms},
     output::{Output, WeakOutput},
-    reexports::calloop::channel::{self, Event, Sender},
+    reexports::calloop::{
+        channel::{self, Event, Sender},
+        timer::{TimeoutAction, Timer},
+    },
     render_elements,
     utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
     wayland::shell::wlr_layer,
@@ -88,6 +93,7 @@ use self::{
     notifications::{CloseReason, Notification},
     quick_settings::{Place, TileKind, Tiles},
     screenshot::ScreenshotAction,
+    session::SavedSession,
     status::{Radio, Sound, Status},
     system::{Command, System, Watching},
     wallpaper::{Palette, Palettes, Rgb},
@@ -98,6 +104,7 @@ pub use self::{
     screenshot::OutputScreenshot,
 };
 use crate::{
+    animation::{self, Animation, Reveal},
     api::workspace::switch_to,
     backend::Backend,
     output::OutputState,
@@ -147,6 +154,12 @@ const FULL_REDRAWS: u8 = 3;
 /// The id of the notification about screenshots, far from those of apps.
 const SCREENSHOT_NOTIFICATION: u32 = u32::MAX;
 const SCREENSHOT_NOTIFICATION_TIME: Duration = Duration::from_secs(4);
+/// The id of the low battery notification, which each warning replaces.
+const BATTERY_NOTIFICATION: u32 = u32::MAX - 1;
+/// How long a warning that isn't critical stays.
+const BATTERY_NOTIFICATION_TIME: Duration = Duration::from_secs(10);
+/// At or below this, a warning is critical: it stays, and gets through Do Not Disturb.
+const BATTERY_CRITICAL: u8 = 10;
 
 /// The settings app's program.
 const SETTINGS_PROGRAM: &str = "aether-settings";
@@ -198,6 +211,10 @@ pub struct Shell {
     /// Whether the theme is dark.
     dark: bool,
     palette: Option<Palettes>,
+    /// Whether the wallpaper couldn't be loaded.
+    wallpaper_failed: bool,
+    /// Whether `system` has been read, and isn't just the default.
+    system_known: bool,
     /// Whether a palette was already requested from the wallpaper.
     palette_requested: bool,
     /// Where other threads send their results. Set once the shell has started.
@@ -232,6 +249,12 @@ pub struct Shell {
     launcher_requested: bool,
     /// Whether a screenshot was asked for.
     screenshot_requested: bool,
+    /// The lowest battery level warned about since it was last plugged in.
+    battery_warned: Option<u8>,
+    /// Where displays were put in the settings app, once read.
+    saved_displays: Option<displays::SavedDisplays>,
+    /// The displays that were put where they were saved, since they were connected.
+    placed_outputs: HashSet<String>,
     /// Whether the tiles are being rearranged.
     editing: bool,
     /// The tile being edited.
@@ -239,6 +262,10 @@ pub struct Shell {
     /// Whether the session is kept from going idle.
     pub stay_awake: bool,
     night_light: bool,
+    /// Whether Bluetooth was last turned on or off here.
+    saved_bluetooth: Option<bool>,
+    /// What Bluetooth still has to be put back to from the last session.
+    restore_bluetooth: Option<bool>,
     /// The outputs Night Light has been applied to.
     night_light_outputs: Vec<WeakOutput>,
 }
@@ -265,6 +292,14 @@ impl Default for Settings {
 }
 
 impl Shell {
+    /// Lets go of an output that was removed, which can't have the keyboard anymore.
+    pub fn output_removed(&mut self, output: &Output) {
+        self.open_panel
+            .take_if(|(open, _)| *open == output.downgrade());
+        self.night_light_outputs
+            .retain(|other| *other != output.downgrade());
+    }
+
     /// Tells other apps about the theme, if there's anything new to tell.
     fn export_theme(&mut self) {
         let Some(palettes) = self.palette else {
@@ -360,6 +395,9 @@ fn write_launch_counts(counts: &HashMap<String, u32>) {
     }
 }
 
+/// How long an output stays black at most while the desktop is loading.
+const REVEAL_TIMEOUT: Duration = Duration::from_secs(8);
+
 /// Results from the shell's other threads.
 #[derive(Debug)]
 enum Message {
@@ -375,6 +413,8 @@ enum Message {
     /// A screenshot was saved, or what went wrong.
     ScreenshotSaved(Result<PathBuf, String>),
     Palette(Palettes),
+    /// The wallpaper couldn't be loaded.
+    WallpaperFailed,
     Wallpaper {
         output: String,
         size: Size<i32, Physical>,
@@ -1000,6 +1040,7 @@ impl OutputPanel {
         ui.on_network_clicked(run(|ssid| Command::ClickNetwork { ssid }));
         ui.on_network_forgotten(run(|ssid| Command::ForgetWifi { ssid }));
         ui.on_bluetooth_clicked(run(|id| Command::ClickBluetooth { id }));
+        ui.on_bluetooth_forgotten(run(|id| Command::ForgetBluetooth { id }));
         ui.on_sink_chosen(run(Command::SetSink));
 
         let percent = |make: fn(u8) -> Command| {
@@ -1214,6 +1255,7 @@ impl OutputPanel {
                     active: network.active,
                     known: network.known,
                     connecting: network.connecting,
+                    in_range: network.in_range,
                 })
                 .collect(),
         );
@@ -1520,8 +1562,8 @@ impl Pinnacle {
 
         output.with_state(|state| {
             if state.screenshot.is_some() {
-                let area = Rectangle::from_size(geo.size);
-                return area
+                // `location` is global, so the overlay is where its output is.
+                return geo
                     .to_f64()
                     .contains(location)
                     .then(|| (ShellSurface::Screenshot, geo.loc.to_f64()));
@@ -1634,15 +1676,29 @@ impl State {
         self.pinnacle.shell.tiles = Tiles::read(&config_dir);
         self.pinnacle.shell.launch_counts = read_launch_counts();
         self.pinnacle.shell.settings = Settings::read(&config_dir);
+
+        let shell = &mut self.pinnacle.shell;
+        let saved = SavedSession::read(&config_dir);
+        shell.night_light = saved.night_light;
+        shell.do_not_disturb = saved.do_not_disturb;
+        shell.stay_awake = saved.stay_awake;
+        shell.saved_bluetooth = saved.bluetooth;
+        shell.restore_bluetooth = saved.bluetooth;
         self.pinnacle.shell.sender = Some(sender);
     }
 
     fn on_shell_message(&mut self, message: Message) {
         match message {
-            Message::Status(status) => self.pinnacle.shell.status = status,
+            Message::Status(status) => self.on_status(status),
             Message::System(system) => {
                 self.pinnacle.shell.dark = system.dark;
+                self.pinnacle.shell.system_known = true;
                 self.pinnacle.shell.system = *system;
+                if let Some(on) = self.pinnacle.shell.restore_bluetooth.take()
+                    && on != self.pinnacle.shell.system.bluetooth_enabled
+                {
+                    self.send_command(Command::SetBluetooth(on));
+                }
             }
             Message::Notification(event) => self.on_notification(event),
             Message::Apps(apps) => {
@@ -1665,6 +1721,7 @@ impl State {
             }
             Message::SettingsGone => self.send_command(Command::Watch(Watching::Tiles)),
             Message::ScreenshotSaved(result) => self.on_screenshot_saved(result),
+            Message::WallpaperFailed => self.pinnacle.shell.wallpaper_failed = true,
             Message::Palette(palette) => {
                 self.pinnacle.shell.palette = Some(palette);
                 for output in self.pinnacle.outputs.clone() {
@@ -1773,6 +1830,7 @@ impl State {
                         if with_palette {
                             let _ = sender.send(Message::Palette(Palettes::fallback()));
                         }
+                        let _ = sender.send(Message::WallpaperFailed);
                     }
                 }
             });
@@ -1866,6 +1924,7 @@ impl State {
                 .toasts
                 .retain(|toast| notifications.iter().any(|n| n.id == toast.id && n.critical));
         }
+        self.save_session();
     }
 
     /// Whether a panel other than this one is open on `output`.
@@ -2025,9 +2084,15 @@ impl State {
         let system = &shell.system;
         let command = match kind {
             TileKind::Wifi => Command::SetWifi(!system.wifi_enabled),
-            TileKind::Bluetooth => Command::SetBluetooth(!system.bluetooth_enabled),
+            TileKind::Bluetooth => {
+                self.toggle_bluetooth();
+                return;
+            }
             TileKind::Airplane => {
-                Command::SetAirplane(system.wifi_enabled || system.bluetooth_enabled)
+                let on = system.wifi_enabled || system.bluetooth_enabled;
+                shell.saved_bluetooth = Some(!on);
+                self.save_session();
+                Command::SetAirplane(on)
             }
             TileKind::Dark => {
                 shell.dark = !shell.dark;
@@ -2046,6 +2111,7 @@ impl State {
             }
             TileKind::StayAwake => {
                 shell.stay_awake = !shell.stay_awake;
+                self.save_session();
                 return;
             }
             TileKind::DoNotDisturb => {
@@ -2055,11 +2121,31 @@ impl State {
             TileKind::NightLight => {
                 shell.night_light = !shell.night_light;
                 shell.night_light_outputs.clear();
+                self.save_session();
                 return;
             }
         };
 
         self.send_command(command);
+    }
+
+    fn toggle_bluetooth(&mut self) {
+        let on = !self.pinnacle.shell.system.bluetooth_enabled;
+        self.pinnacle.shell.saved_bluetooth = Some(on);
+        self.save_session();
+        self.send_command(Command::SetBluetooth(on));
+    }
+
+    /// Keeps what's on and off for the next time the session starts.
+    fn save_session(&self) {
+        let shell = &self.pinnacle.shell;
+        SavedSession {
+            night_light: shell.night_light,
+            do_not_disturb: shell.do_not_disturb,
+            stay_awake: shell.stay_awake,
+            bluetooth: shell.saved_bluetooth,
+        }
+        .write(&self.pinnacle.config.config_dir);
     }
 
     /// Starts a program that's not ours to look after.
@@ -2150,6 +2236,7 @@ impl State {
         let shell = &mut self.pinnacle.shell;
         shell.settings.wallpaper = Some(PathBuf::from(path));
         shell.palette_requested = false;
+        shell.wallpaper_failed = false;
 
         for output in &self.pinnacle.outputs {
             output.with_state_mut(|state| {
@@ -2161,7 +2248,21 @@ impl State {
         }
     }
 
+    /// Changes a display's scale, and keeps that for next time.
     fn set_output_scale(&mut self, name: &str, scale: f32) {
+        let config_dir = self.pinnacle.config.config_dir.clone();
+        let saved = self
+            .pinnacle
+            .shell
+            .saved_displays
+            .get_or_insert_with(|| displays::SavedDisplays::read(&config_dir));
+        saved.scales.insert(name.to_owned(), scale);
+        saved.write(&config_dir);
+
+        self.apply_output_scale(name, scale);
+    }
+
+    fn apply_output_scale(&mut self, name: &str, scale: f32) {
         let output = self
             .pinnacle
             .outputs
@@ -2187,6 +2288,152 @@ impl State {
             .update::<State>();
     }
 
+    /// Puts displays where the settings app says, and keeps that for next time.
+    fn arrange_displays(&mut self, positions: Vec<aether_common::DisplayPosition>) {
+        let config_dir = self.pinnacle.config.config_dir.clone();
+        let saved = self
+            .pinnacle
+            .shell
+            .saved_displays
+            .get_or_insert_with(|| displays::SavedDisplays::read(&config_dir));
+        for position in &positions {
+            saved
+                .positions
+                .insert(position.name.clone(), [position.x, position.y]);
+        }
+        saved.write(&config_dir);
+
+        self.move_outputs(
+            positions
+                .into_iter()
+                .map(|position| (position.name, (position.x, position.y)))
+                .collect(),
+        );
+    }
+
+    /// Puts newly connected displays where they were saved.
+    fn place_new_outputs(&mut self) {
+        let connected = self
+            .pinnacle
+            .outputs
+            .iter()
+            .map(|output| output.name())
+            .collect::<HashSet<_>>();
+        let shell = &mut self.pinnacle.shell;
+        shell.placed_outputs.retain(|name| connected.contains(name));
+        if connected
+            .iter()
+            .all(|name| shell.placed_outputs.contains(name))
+        {
+            return;
+        }
+        let new = connected
+            .difference(&shell.placed_outputs)
+            .cloned()
+            .collect::<Vec<_>>();
+        shell.placed_outputs.clone_from(&connected);
+
+        // How much space they take up depends on their scale, so that comes first.
+        let config_dir = self.pinnacle.config.config_dir.clone();
+        let scales = shell
+            .saved_displays
+            .get_or_insert_with(|| displays::SavedDisplays::read(&config_dir))
+            .scales
+            .clone();
+        for name in new {
+            if let Some(&scale) = scales.get(&name) {
+                self.apply_output_scale(&name, scale);
+            }
+        }
+
+        let shell = &mut self.pinnacle.shell;
+        let saved = shell
+            .saved_displays
+            .get_or_insert_with(|| displays::SavedDisplays::read(&config_dir));
+        let now = self
+            .pinnacle
+            .outputs
+            .iter()
+            .filter_map(|output| {
+                let geo = self.pinnacle.space.output_geometry(output)?;
+                Some((
+                    output.name(),
+                    aether_common::displays::Rect {
+                        x: geo.loc.x,
+                        y: geo.loc.y,
+                        width: geo.size.w,
+                        height: geo.size.h,
+                    },
+                ))
+            })
+            .collect::<Vec<_>>();
+        let places = saved.places(&now);
+        self.move_outputs(places);
+    }
+
+    /// Moves displays, by name, taking their floating windows along.
+    fn move_outputs(&mut self, places: Vec<(String, (i32, i32))>) {
+        let mut moved = false;
+
+        for (name, (x, y)) in places {
+            let output = self
+                .pinnacle
+                .outputs
+                .iter()
+                .find(|output| output.name() == name)
+                .cloned();
+            let Some(output) = output else {
+                continue;
+            };
+            let loc = Point::<i32, Logical>::from((x, y));
+            let delta = loc - output.current_location();
+            if delta == Point::default() {
+                continue;
+            }
+            moved = true;
+
+            let floating = self
+                .pinnacle
+                .windows
+                .iter()
+                .filter(|win| win.output(&self.pinnacle).as_ref() == Some(&output))
+                .filter(|win| win.with_state(|state| state.layout_mode.is_floating()))
+                .cloned()
+                .collect::<Vec<_>>();
+
+            self.pinnacle.change_output_state(
+                &mut self.backend,
+                &output,
+                None,
+                None,
+                None,
+                Some(loc),
+            );
+
+            for win in floating {
+                if let Some(at) = self.pinnacle.space.element_location(&win) {
+                    self.pinnacle.map_window_to(&win, at + delta);
+                }
+                win.with_state_mut(|state| {
+                    if let Some(at) = state.floating_loc() {
+                        state.set_floating_loc(at + delta);
+                    }
+                });
+            }
+
+            self.pinnacle.request_layout(&output);
+        }
+
+        if moved {
+            self.pinnacle
+                .output_management_manager_state
+                .update::<State>();
+            for output in self.pinnacle.outputs.clone() {
+                self.schedule_render(&output);
+            }
+        }
+    }
+
     fn on_settings_request(&mut self, request: Request) {
         match request {
             Request::Snapshot => (),
@@ -2206,15 +2453,16 @@ impl State {
             }
             Request::ForgetWifi { ssid } => self.send_command(Command::ForgetWifi { ssid }),
             Request::ToggleBluetooth => {
-                let enabled = self.pinnacle.shell.system.bluetooth_enabled;
-                self.send_command(Command::SetBluetooth(!enabled));
+                self.toggle_bluetooth();
             }
             Request::ClickBluetooth { id } => self.send_command(Command::ClickBluetooth { id }),
+            Request::ForgetBluetooth { id } => self.send_command(Command::ForgetBluetooth { id }),
             Request::SetBrightness(percent) => self.send_command(Command::SetBrightness(percent)),
             Request::ToggleDark => self.on_tile_clicked(TileKind::Dark),
             Request::ToggleNightLight => self.on_tile_clicked(TileKind::NightLight),
             Request::SetScale { output, scale } => self.set_output_scale(&output, scale),
             Request::SetWallpaper(path) => self.set_wallpaper(path),
+            Request::ArrangeDisplays(positions) => self.arrange_displays(positions),
             Request::SetVolume(percent) => self.send_command(Command::SetVolume(percent)),
             Request::ToggleMute => self.on_tile_clicked(TileKind::Audio),
             Request::SetSink(name) => self.send_command(Command::SetSink(name)),
@@ -2245,13 +2493,24 @@ impl State {
             .pinnacle
             .outputs
             .iter()
-            .map(|output| aether_common::Output {
-                name: output.name(),
-                resolution: output
-                    .current_mode()
-                    .map(|mode| format!("{} × {}", mode.size.w, mode.size.h))
-                    .unwrap_or_default(),
-                scale: output.current_scale().fractional_scale(),
+            .map(|output| {
+                let geo = self
+                    .pinnacle
+                    .space
+                    .output_geometry(output)
+                    .unwrap_or_default();
+                aether_common::Output {
+                    name: output.name(),
+                    resolution: output
+                        .current_mode()
+                        .map(|mode| format!("{} × {}", mode.size.w, mode.size.h))
+                        .unwrap_or_default(),
+                    scale: output.current_scale().fractional_scale(),
+                    x: geo.loc.x,
+                    y: geo.loc.y,
+                    width: geo.size.w,
+                    height: geo.size.h,
+                }
             })
             .collect();
 
@@ -2281,6 +2540,7 @@ impl State {
                     active: network.active,
                     known: network.known,
                     connecting: network.connecting,
+                    in_range: network.in_range,
                 })
                 .collect(),
             bluetooth_enabled: system.bluetooth_enabled,
@@ -2548,6 +2808,44 @@ impl State {
         }
     }
 
+    fn on_status(&mut self, status: Status) {
+        let shell = &mut self.pinnacle.shell;
+        let was_charging = shell.status.battery.is_some_and(|battery| battery.charging);
+        shell.status = status;
+
+        let battery = status.battery;
+        if let Some(level) = status::battery_warning(battery, &mut shell.battery_warned) {
+            let critical = level <= BATTERY_CRITICAL;
+            self.on_notification(notifications::Event::Received(Notification {
+                id: BATTERY_NOTIFICATION,
+                app: "Battery".to_owned(),
+                summary: format!("Battery at {}%", battery.map_or(level, |b| b.percent)),
+                body: if critical {
+                    "Plug in now to keep working.".to_owned()
+                } else {
+                    "Plug in soon.".to_owned()
+                },
+                has_default_action: false,
+                critical,
+                timeout: (!critical).then_some(BATTERY_NOTIFICATION_TIME),
+                received: chrono::Local::now(),
+            }));
+        } else if !was_charging && battery.is_some_and(|battery| battery.charging) {
+            // Plugging in answers the warning.
+            let shell = &mut self.pinnacle.shell;
+            let before = shell.notifications.len();
+            shell.notifications.retain(|n| n.id != BATTERY_NOTIFICATION);
+            shell
+                .toasts
+                .retain(|toast| toast.id != BATTERY_NOTIFICATION);
+            if shell.notifications.len() != before {
+                for output in self.pinnacle.outputs.clone() {
+                    self.schedule_render(&output);
+                }
+            }
+        }
+    }
+
     /// Puts a saved screenshot on the clipboard, and says what happened.
     fn on_screenshot_saved(&mut self, result: Result<PathBuf, String>) {
         let (summary, body) = match result {
@@ -2750,8 +3048,7 @@ impl State {
                 self.send_command(Command::SetWifi(!enabled));
             }
             PanelAction::ToggleBluetooth => {
-                let enabled = self.pinnacle.shell.system.bluetooth_enabled;
-                self.send_command(Command::SetBluetooth(!enabled));
+                self.toggle_bluetooth();
             }
             PanelAction::ToggleMicrophone => {
                 let muted = self.pinnacle.shell.system.mic_muted;
@@ -2883,6 +3180,66 @@ impl State {
         }
     }
 
+    /// Shows `output` once everything that belongs on it is there.
+    fn update_reveal(&mut self, output: &Output) {
+        let shell = &self.pinnacle.shell;
+        let has_wallpaper = shell.settings.wallpaper.is_some() && !shell.wallpaper_failed;
+        let system_known = shell.system_known;
+
+        let changed = output.with_state_mut(|state| {
+            let since = match state.reveal {
+                Reveal::NotStarted => {
+                    state.reveal = Reveal::Waiting(Instant::now());
+                    return true;
+                }
+                Reveal::Waiting(since) => since,
+                Reveal::Running(_) | Reveal::Done => return false,
+            };
+
+            let ready = state.bar.is_some()
+                && system_known
+                && !state.workspaces.is_empty()
+                && (!has_wallpaper
+                    || state
+                        .wallpaper
+                        .as_ref()
+                        .is_some_and(|wallpaper| wallpaper.buffer.is_some()));
+            // Something being broken shouldn't leave the screen black.
+            if !ready && since.elapsed() < REVEAL_TIMEOUT {
+                return false;
+            }
+
+            state.reveal = Reveal::Running(Animation::new(
+                animation::duration::REVEAL,
+                animation::Curve::STANDARD,
+            ));
+            true
+        });
+
+        if changed {
+            if output.with_state(|state| matches!(state.reveal, Reveal::Running(_))) {
+                // The colors may have been set before the display was even on, and not have
+                // stuck, so do that again.
+                self.pinnacle
+                    .shell
+                    .night_light_outputs
+                    .retain(|other| *other != output.downgrade());
+            }
+            if output.with_state(|state| matches!(state.reveal, Reveal::Waiting(_))) {
+                // Nothing else might happen by then.
+                let timer = Timer::from_duration(REVEAL_TIMEOUT);
+                let inserted = self
+                    .pinnacle
+                    .loop_handle
+                    .insert_source(timer, |_, _, _| TimeoutAction::Drop);
+                if let Err(err) = inserted {
+                    warn!("Failed to start a timer: {err}");
+                }
+            }
+            self.schedule_render(output);
+        }
+    }
+
     /// Tints the outputs if Night Light is on and it hasn't been done yet.
     fn refresh_night_light(&mut self) {
         let Backend::Udev(udev) = &mut self.backend else {
@@ -2929,6 +3286,7 @@ impl State {
         if self.pinnacle.shell.sender.is_none() {
             self.start_shell();
         }
+        self.place_new_outputs();
 
         slint::platform::update_timers_and_animations();
 
@@ -2979,6 +3337,8 @@ impl State {
             };
             let scale = output.current_scale().fractional_scale();
 
+            self.update_reveal(&output);
+
             // Nothing of the shell shows until it knows what colors to have.
             self.request_wallpaper(&output, geo.size);
             if self.pinnacle.shell.palette.is_none() {
@@ -3001,6 +3361,9 @@ impl State {
                     Err(err) => {
                         error!("Failed to create the bar, running without a shell: {err}");
                         self.pinnacle.shell.disabled = true;
+                        for output in &self.pinnacle.outputs {
+                            output.with_state_mut(|state| state.reveal = Reveal::Done);
+                        }
                         return;
                     }
                 }
@@ -3103,6 +3466,8 @@ impl State {
 
                 (drawn, panel_visible)
             });
+
+            self.update_reveal(&output);
 
             // The blur behind a panel has to keep up with what's going on behind it.
             if drawn || panel_visible {

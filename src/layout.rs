@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+pub mod dwindle;
 pub mod tree;
 
 use std::{
@@ -21,9 +22,9 @@ use crate::{
     backend::Backend,
     output::OutputName,
     state::{Pinnacle, State, WithState},
-    workspace::WorkspaceId,
+    workspace::{Workspace, WorkspaceId},
     util::transaction::{Location, PendingTransaction, TransactionBuilder},
-    window::{UnmappingWindow, WindowElement},
+    window::{UnmappingWindow, WindowElement, window_state::WindowId},
 };
 
 impl Pinnacle {
@@ -43,10 +44,12 @@ impl Pinnacle {
             (zone.size.w, zone.size.h)
         };
 
-        let (geometries, nodes): (Vec<_>, Vec<_>) = tree
-            .compute_geos(output_width as u32, output_height as u32)
-            .into_iter()
-            .unzip();
+        let mut geometries = tree.compute_geos(output_width as u32, output_height as u32);
+        let leaves = self
+            .layout_state
+            .dwindle_leaves
+            .get(&output.downgrade())
+            .cloned();
 
         let (windows_on_foc_workspaces, to_unmap) = output.with_state(|state| {
             let focused_workspaces = state.focused_workspaces().cloned().collect::<IndexSet<_>>();
@@ -82,7 +85,7 @@ impl Pinnacle {
             }
         }
 
-        let tiled_windows = windows_on_foc_workspaces
+        let mut tiled_windows = windows_on_foc_workspaces
             .iter()
             .filter(|win| !win.is_x11_override_redirect())
             .filter(|win| {
@@ -90,7 +93,26 @@ impl Pinnacle {
                     state.layout_mode.is_tiled() || state.layout_mode.is_spilled()
                 })
             })
-            .cloned();
+            .cloned()
+            .collect::<Vec<_>>();
+
+        // These leaves are for certain windows. Maximized and fullscreen ones have theirs
+        // kept for them, and windows without one get it from the layout that's on its way.
+        if let Some(leaves) = leaves {
+            (tiled_windows, geometries) = leaves
+                .iter()
+                .zip(geometries)
+                .filter_map(|(id, geo)| {
+                    let window = tiled_windows
+                        .iter()
+                        .find(|win| win.with_state(|state| state.id == *id))?;
+                    Some((window.clone(), geo))
+                })
+                .unzip();
+        }
+
+        let tiled_windows = tiled_windows.into_iter();
+        let (geometries, nodes): (Vec<_>, Vec<_>) = geometries.into_iter().unzip();
 
         let Some(output_geo) = self.space.output_geometry(output) else {
             warn!("Cannot update_windows_from_tree without output geo");
@@ -183,6 +205,11 @@ impl Pinnacle {
 
         if let (Some(first), Some(second)) = (win1_index, win2_index) {
             self.windows.swap(first, second);
+
+            let id = |win: &WindowElement| win.with_state(|state| state.id);
+            for tree in self.layout_state.dwindle_trees.values_mut() {
+                tree.swap(id(win1), id(win2));
+            }
         }
     }
 }
@@ -206,6 +233,12 @@ pub struct LayoutState {
 
     pub current_layout_tree_ids: HashMap<WeakOutput, u32>,
     pub layout_trees: HashMap<WeakOutput, HashMap<u32, LayoutTree>>,
+
+    /// How the windows of workspaces with the dwindle layout are split.
+    dwindle_trees: HashMap<Workspace, dwindle::Tree<WindowId>>,
+    /// The windows that the leaves of an output's current layout tree are for,
+    /// if it has the dwindle layout.
+    dwindle_leaves: HashMap<WeakOutput, Vec<WindowId>>,
 
     pub pending_transactions: PendingTransactions,
     pub pending_unmaps: PendingUnmaps,
@@ -326,6 +359,10 @@ impl LayoutState {
             .pending
             .remove(&output.downgrade());
         self.layout_trees.remove(&output.downgrade());
+        self.dwindle_leaves.remove(&output.downgrade());
+        // What this was waiting for isn't going to finish.
+        self.pending_resize = false;
+        self.pending_swap = false;
     }
 
     pub fn current_tree_for_output(&mut self, output: &Output) -> Option<&mut LayoutTree> {
@@ -435,16 +472,23 @@ impl State {
                 let old_loc = self.pinnacle.space.element_location(&window);
                 let new_size = window.geometry().size;
                 let old_size = window.with_state_mut(|state| state.layout_size.replace(new_size));
+                let floating = window.with_state(|state| {
+                    state.layout_mode.is_floating() || state.layout_mode.is_spilled()
+                });
+                let was_floating = window
+                    .with_state_mut(|state| std::mem::replace(&mut state.placed_floating, floating));
 
                 self.pinnacle.space.map_element(window.clone(), loc, false);
                 outputs.extend(self.pinnacle.space.outputs_for_element(&window));
 
-                // Tiled windows glide to their new place and size. Windows that weren't shown
-                // before (new, or on a workspace being switched to) have no old place and just appear.
+                // Windows glide to their new place and size, unless they're floating around, which
+                // is them being dragged. Windows that weren't shown before (new, or on a workspace
+                // being switched to) have no old place and just appear.
                 if animate
                     && let Some(old_loc) = old_loc
                     && let Some(old_size) = old_size
-                    && window.with_state(|state| state.layout_mode.is_tiled())
+                    && !(floating && was_floating)
+                    && !window.is_x11_override_redirect()
                 {
                     window.start_move_animation((old_loc, old_size), (loc, new_size));
                 }
@@ -517,6 +561,113 @@ impl Pinnacle {
     }
 }
 
+impl Pinnacle {
+    /// Lays out the windows of `output`'s shown workspace by its dwindle tree.
+    ///
+    /// The gaps come from `generated`, the tree the config made for as many windows.
+    fn dwindle_layout(
+        &mut self,
+        output: &Output,
+        generated: &LayoutNode,
+    ) -> Option<(LayoutNode, Vec<WindowId>)> {
+        let workspace = output.with_state(|state| state.focused_workspaces().next().cloned())?;
+        let zone = crate::shell::usable_zone(output);
+
+        let windows = self
+            .windows
+            .iter()
+            .filter(|win| !win.is_x11_override_redirect())
+            .filter_map(|win| {
+                win.with_state(|state| {
+                    (state.workspaces.contains(&workspace) && state.layout_mode.is_in_layout())
+                        .then_some(state.id)
+                })
+            })
+            .collect::<Vec<_>>();
+        let recent = self
+            .keyboard_focus_stack
+            .windows()
+            .rev()
+            .map(|win| win.with_state(|state| state.id))
+            .collect::<Vec<_>>();
+
+        let tree = self
+            .layout_state
+            .dwindle_trees
+            .entry(workspace)
+            .or_default();
+        tree.update(&windows, &recent, (zone.size.w as f32, zone.size.h as f32));
+
+        let outer_gaps = generated.style.margin;
+        let mut inner_gaps = outer_gaps;
+        let mut node = generated;
+        while let Some(child) = node.children.first() {
+            node = child;
+            inner_gaps = node.style.margin;
+        }
+
+        let root = LayoutNode {
+            style: taffy::Style {
+                margin: outer_gaps,
+                ..generated.style.clone()
+            },
+            children: tree
+                .root()
+                .map(|root| dwindle_node(root, 1.0, inner_gaps))
+                .into_iter()
+                .collect(),
+            ..generated.clone()
+        };
+        Some((root, tree.windows()))
+    }
+}
+
+/// Turns part of a dwindle tree into a layout node that gets `share` of its parent.
+fn dwindle_node(
+    node: &dwindle::Node<WindowId>,
+    share: f32,
+    gaps: taffy::Rect<taffy::LengthPercentageAuto>,
+) -> LayoutNode {
+    let mut style = taffy::Style {
+        flex_basis: taffy::Dimension::percent(share),
+        flex_grow: 1.0,
+        ..Default::default()
+    };
+    let mut children = Vec::new();
+
+    match node {
+        dwindle::Node::Leaf(_) => style.margin = gaps,
+        dwindle::Node::Split {
+            direction,
+            ratio,
+            halves,
+        } => {
+            style.flex_direction = match direction {
+                dwindle::Direction::Row => taffy::FlexDirection::Row,
+                dwindle::Direction::Column => taffy::FlexDirection::Column,
+            };
+            let [first, second] = &**halves;
+            children = vec![
+                dwindle_node(first, *ratio, gaps),
+                dwindle_node(second, 1.0 - ratio, gaps),
+            ];
+        }
+    }
+
+    // Siblings are visited in this order.
+    for (index, child) in children.iter_mut().enumerate() {
+        child.traversal_index = index as u32;
+    }
+
+    LayoutNode {
+        label: None,
+        traversal_index: 0,
+        traversal_overrides: HashMap::new(),
+        style,
+        children,
+    }
+}
+
 impl State {
     pub fn apply_layout_tree(
         &mut self,
@@ -529,14 +680,33 @@ impl State {
             anyhow::bail!("Output was invalid");
         };
 
-        let tree_entry = self
-            .pinnacle
-            .layout_state
+        let dwindle = (root_node.label.as_deref() == Some(dwindle::LABEL))
+            .then(|| self.pinnacle.dwindle_layout(&output, &root_node))
+            .flatten();
+        let (root_node, leaves) = match dwindle {
+            Some((root_node, leaves)) => (root_node, Some(leaves)),
+            None => (root_node, None),
+        };
+
+        let layout_state = &mut self.pinnacle.layout_state;
+        let trees = layout_state
             .layout_trees
             .entry(output.downgrade())
-            .or_default()
-            .entry(tree_id);
-        match tree_entry {
+            .or_default();
+        match &leaves {
+            Some(leaves) => {
+                layout_state
+                    .dwindle_leaves
+                    .insert(output.downgrade(), leaves.clone());
+                // The dwindle tree knows the sizes, so there's nothing to carry over.
+                trees.remove(&tree_id);
+            }
+            None => {
+                layout_state.dwindle_leaves.remove(&output.downgrade());
+            }
+        }
+
+        match trees.entry(tree_id) {
             Entry::Occupied(occupied_entry) => {
                 let tree = occupied_entry.into_mut();
                 tree.diff(root_node);
@@ -572,6 +742,9 @@ impl State {
         resize_x_dir: ResizeDir,
         resize_y_dir: ResizeDir,
     ) {
+        // Without a layout coming out of this, there's none to wait for.
+        self.pinnacle.layout_state.pending_resize = false;
+
         if window.with_state(|state| !state.layout_mode.is_tiled()) {
             return;
         }
@@ -593,8 +766,23 @@ impl State {
             return;
         };
 
+        if !tree.contains(node) {
+            return;
+        }
         tree.resize_tile(node, new_size, resize_x_dir, resize_y_dir);
+        let ratios = tree.split_ratios();
 
+        let layout_state = &mut self.pinnacle.layout_state;
+        if let Some(leaves) = layout_state.dwindle_leaves.get(&output.downgrade())
+            && let Some(dwindle) = window
+                .with_state(|state| state.workspaces.first().cloned())
+                .and_then(|workspace| layout_state.dwindle_trees.get_mut(&workspace))
+            && dwindle.windows() == *leaves
+        {
+            dwindle.set_ratios(&ratios);
+        }
+
+        layout_state.pending_resize = true;
         self.pinnacle
             .update_windows_from_tree(&output, &mut self.backend, true);
     }

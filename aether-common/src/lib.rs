@@ -13,6 +13,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+pub mod displays;
+
+pub use displays::DisplayPosition;
+
 /// The settings app's Wayland app id, which is also its desktop entry's name.
 pub const SETTINGS_APP_ID: &str = "org.aether.Settings";
 
@@ -85,6 +89,13 @@ pub struct Network {
     pub active: bool,
     pub known: bool,
     pub connecting: bool,
+    /// Compositors from before this only sent the ones in range.
+    #[serde(default = "in_range")]
+    pub in_range: bool,
+}
+
+fn in_range() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +121,15 @@ pub struct Output {
     pub name: String,
     pub resolution: String,
     pub scale: f64,
+    /// Where it is and how big, in logical pixels.
+    #[serde(default)]
+    pub x: i32,
+    #[serde(default)]
+    pub y: i32,
+    #[serde(default)]
+    pub width: i32,
+    #[serde(default)]
+    pub height: i32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +190,9 @@ pub enum Request {
     ClickBluetooth {
         id: String,
     },
+    ForgetBluetooth {
+        id: String,
+    },
     SetBrightness(u8),
     ToggleDark,
     ToggleNightLight,
@@ -178,6 +201,8 @@ pub enum Request {
         scale: f32,
     },
     SetWallpaper(PathBuf),
+    /// Puts displays here, which [`displays::arrange`] worked out.
+    ArrangeDisplays(Vec<DisplayPosition>),
     SetVolume(u8),
     ToggleMute,
     SetSink(String),

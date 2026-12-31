@@ -6,7 +6,7 @@
 import { Icons } from "../../src/shell/ui/icons.slint";
 import { Icon, Motion, Theme } from "../../src/shell/ui/theme.slint";
 import {
-    BluetoothItem, NetworkItem, PasswordPrompt, Row, Section, SinkItem, Slider, Switch,
+    BluetoothItem, ForgetPrompt, NetworkItem, PasswordPrompt, Row, Section, SinkItem, Slider, Switch,
 } from "../../src/shell/ui/quick_settings.slint";
 
 export { Theme }
@@ -37,6 +37,9 @@ export struct InfoItem {
 export struct WallpaperItem {
     path: string,
     thumbnail: image,
+    // Neither of these are set while it's being loaded.
+    loaded: bool,
+    failed: bool,
     active: bool,
 }
 
@@ -44,6 +47,19 @@ export struct OutputItem {
     name: string,
     resolution: string,
     scale: float,
+    // Where it is and how big, in logical pixels.
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+}
+
+// Space taken by all the displays together, in logical pixels.
+export struct Arrangement {
+    left: int,
+    top: int,
+    width: int,
+    height: int,
 }
 
 global Sizes {
@@ -210,6 +226,84 @@ component LabeledSlider {
     }
 }
 
+// A display in the arrangement, which can be dragged next to another.
+component DisplayBox {
+    in property <OutputItem> output;
+    // Pixels on screen for each logical pixel.
+    in property <float> zoom;
+    // Where the arrangement's top left corner is drawn.
+    in property <length> origin-x;
+    in property <length> origin-y;
+    in property <Arrangement> arrangement;
+    // Dropped with its top left corner here, in logical pixels.
+    callback dropped(int, int);
+
+    property <length> drag-x;
+    property <length> drag-y;
+
+    x: origin-x + (output.x - arrangement.left) * zoom * 1px + drag-x;
+    y: origin-y + (output.y - arrangement.top) * zoom * 1px + drag-y;
+    width: output.width * zoom * 1px;
+    height: output.height * zoom * 1px;
+    z: touch.pressed ? 1 : 0;
+
+    Rectangle {
+        x: 2px;
+        y: 2px;
+        width: parent.width - 4px;
+        height: parent.height - 4px;
+        border-radius: 10px;
+        background: touch.pressed
+            ? Theme.accent
+            : Theme.accent.with-alpha(touch.has-hover ? 0.4 : 0.28);
+        border-width: 2px;
+        border-color: Theme.accent;
+        animate background { duration: Motion.short; }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            padding: 6px;
+
+            Text {
+                text: output.name;
+                horizontal-alignment: center;
+                font-size: 13px;
+                font-weight: 600;
+                overflow: elide;
+                color: touch.pressed ? Theme.on-primary : Theme.on-surface;
+            }
+
+            Text {
+                text: output.resolution;
+                horizontal-alignment: center;
+                font-size: 11px;
+                overflow: elide;
+                color: touch.pressed ? Theme.on-primary : Theme.on-surface-variant;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
+        moved => {
+            root.drag-x += self.mouse-x - self.pressed-x;
+            root.drag-y += self.mouse-y - self.pressed-y;
+        }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                if root.drag-x != 0 || root.drag-y != 0 {
+                    root.dropped(
+                        round(output.x + root.drag-x / 1px / zoom),
+                        round(output.y + root.drag-y / 1px / zoom));
+                }
+                root.drag-x = 0;
+                root.drag-y = 0;
+            }
+        }
+    }
+}
+
 component Chip {
     in property <string> text;
     in property <bool> active;
@@ -240,6 +334,7 @@ component Chip {
 }
 
 export component SettingsApp inherits Window {
+    icon: @image-url("../org.aether.Settings.svg");
     in property <SettingsPage> page;
     // When there's only room for one thing, whether that's the open topic and not the list.
     in-out property <bool> detail-open: true;
@@ -258,6 +353,7 @@ export component SettingsApp inherits Window {
     in property <bool> night-light;
     in property <bool> night-light-available;
     in property <[OutputItem]> outputs;
+    in property <Arrangement> arrangement;
 
     in property <[WallpaperItem]> wallpapers;
 
@@ -290,10 +386,12 @@ export component SettingsApp inherits Window {
     callback password-entered(string, string);
     callback bluetooth-toggled();
     callback bluetooth-clicked(string);
+    callback bluetooth-forgotten(string);
     callback brightness-changed(float);
     callback dark-toggled();
     callback night-light-toggled();
     callback scale-chosen(string, float);
+    callback display-moved(string, int, int);
     callback wallpaper-chosen(string);
     callback volume-changed(float);
     callback mute-toggled();
@@ -314,6 +412,9 @@ export component SettingsApp inherits Window {
     property <[float]> scales: [1, 1.25, 1.5, 1.75, 2];
     property <string> prompt-ssid;
     property <string> forget-ssid;
+    // The Bluetooth device to forget, and its name.
+    property <string> forget-device;
+    property <string> forget-device-name;
 
     function page-title() -> string {
         if page == SettingsPage.network {
@@ -353,6 +454,9 @@ export component SettingsApp inherits Window {
         }
         if network.active {
             return "Connected, \{signal-text(network.bars)}";
+        }
+        if !network.in-range {
+            return "Saved";
         }
         if network.known {
             return "Saved, \{signal-text(network.bars)}";
@@ -460,6 +564,7 @@ export component SettingsApp inherits Window {
                         clicked => {
                             prompt-ssid = "";
                             forget-ssid = "";
+                            forget-device = "";
                             root.page-chosen(item.page);
                         }
                     }
@@ -571,16 +676,41 @@ export component SettingsApp inherits Window {
                         }
                     }
 
+                    if page == SettingsPage.network && prompt-ssid != "": Group {
+                        VerticalLayout {
+                            padding: 12px;
+
+                            if prompt-ssid != "": PasswordPrompt {
+                                ssid: prompt-ssid;
+                                init => {
+                                    self.focus-input();
+                                }
+                                submit(password) => {
+                                    root.password-entered(prompt-ssid, password);
+                                    prompt-ssid = "";
+                                }
+                                cancelled => {
+                                    prompt-ssid = "";
+                                }
+                            }
+                        }
+                    }
+
                     if page == SettingsPage.network && wifi-enabled: Group {
                         VerticalLayout {
                             padding: 6px;
 
-                            if networks.length == 0: Row {
+                            if networks.length == 0 || !networks[0].in-range: Row {
                                 icon: Icons.wifi;
                                 title: "Looking for networks…";
                             }
 
-                            for network in networks: VerticalLayout {
+                            for network[index] in networks: VerticalLayout {
+                                if !network.in-range && (index == 0 || networks[index - 1].in-range): Section {
+                                    x: 16px;
+                                    text: "Saved, out of range";
+                                }
+
                                 Row {
                                     icon: network.bars >= 3
                                         ? Icons.wifi
@@ -588,11 +718,16 @@ export component SettingsApp inherits Window {
                                     title: network.ssid;
                                     subtitle: network-subtitle(network);
                                     active: network.active;
-                                    // Forgetting takes a second click, shown by a check mark.
-                                    end-icon: network.known
-                                        ? forget-ssid == network.ssid ? Icons.check : Icons.close
-                                        : network.secured ? Icons.lock : "";
+                                    end-icon: network.secured && !network.known ? Icons.lock : "";
+                                    end-text: network.known ? "Forget" : "";
+                                    secondary-clicked => {
+                                        self.end-clicked();
+                                    }
                                     clicked => {
+                                        if !network.in-range {
+                                            self.end-clicked();
+                                            return;
+                                        }
                                         forget-ssid = "";
                                         if network.secured && !network.known && !network.active {
                                             prompt-ssid = prompt-ssid == network.ssid
@@ -605,24 +740,20 @@ export component SettingsApp inherits Window {
                                     }
                                     end-clicked => {
                                         if network.known {
-                                            if forget-ssid == network.ssid {
-                                                forget-ssid = "";
-                                                root.network-forgotten(network.ssid);
-                                            } else {
-                                                forget-ssid = network.ssid;
-                                            }
+                                            prompt-ssid = "";
+                                            forget-ssid = network.ssid;
                                         }
                                     }
                                 }
 
-                                if prompt-ssid == network.ssid: PasswordPrompt {
-                                    ssid: network.ssid;
-                                    init => {
-                                        self.focus-input();
+                                if network.known && forget-ssid == network.ssid: ForgetPrompt {
+                                    name: network.ssid;
+                                    confirmed => {
+                                        root.network-forgotten(network.ssid);
+                                        forget-ssid = "";
                                     }
-                                    submit(password) => {
-                                        root.password-entered(network.ssid, password);
-                                        prompt-ssid = "";
+                                    cancelled => {
+                                        forget-ssid = "";
                                     }
                                 }
                             }
@@ -636,6 +767,23 @@ export component SettingsApp inherits Window {
                             on: bluetooth-enabled;
                             toggled => {
                                 root.bluetooth-toggled();
+                            }
+                        }
+                    }
+
+                    if page == SettingsPage.devices && forget-device != "": Group {
+                        VerticalLayout {
+                            padding: 12px;
+
+                            if forget-device != "": ForgetPrompt {
+                                name: forget-device-name;
+                                confirmed => {
+                                    root.bluetooth-forgotten(forget-device);
+                                    forget-device = "";
+                                }
+                                cancelled => {
+                                    forget-device = "";
+                                }
                             }
                         }
                     }
@@ -666,6 +814,14 @@ export component SettingsApp inherits Window {
                                     title: device.name;
                                     subtitle: device-subtitle(device);
                                     active: device.connected;
+                                    end-text: device.paired ? "Forget" : "";
+                                    secondary-clicked => {
+                                        self.end-clicked();
+                                    }
+                                    end-clicked => {
+                                        forget-device-name = device.name;
+                                        forget-device = device.id;
+                                    }
                                     clicked => {
                                         root.bluetooth-clicked(device.id);
                                     }
@@ -728,6 +884,48 @@ export component SettingsApp inherits Window {
                         }
                     }
 
+                    if page == SettingsPage.display && outputs.length > 1: Group {
+                        VerticalLayout {
+                            padding: 14px;
+                            padding-left: 16px;
+                            spacing: 4px;
+
+                            Text {
+                                text: "Arrangement";
+                                font-size: 14px;
+                                font-weight: 500;
+                                color: Theme.on-surface;
+                            }
+
+                            Text {
+                                text: "Drag the displays to match where they are on your desk";
+                                font-size: 12px;
+                                wrap: word-wrap;
+                                color: Theme.on-surface-variant;
+                            }
+
+                            canvas := Rectangle {
+                                property <float> zoom: min(
+                                    (self.width - 32px) / 1px / max(1, arrangement.width),
+                                    (self.height - 32px) / 1px / max(1, arrangement.height));
+
+                                height: 220px;
+                                clip: true;
+
+                                for output in outputs: DisplayBox {
+                                    output: output;
+                                    zoom: canvas.zoom;
+                                    arrangement: root.arrangement;
+                                    origin-x: (canvas.width - root.arrangement.width * canvas.zoom * 1px) / 2;
+                                    origin-y: (canvas.height - root.arrangement.height * canvas.zoom * 1px) / 2;
+                                    dropped(x, y) => {
+                                        root.display-moved(output.name, x, y);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if page == SettingsPage.display: VerticalLayout {
                         spacing: 12px;
 
@@ -768,7 +966,7 @@ export component SettingsApp inherits Window {
 
                     if page == SettingsPage.style && wallpapers.length == 0: Text {
                         height: 40px;
-                        text: "Finding wallpapers in Pictures/Wallpapers…";
+                        text: "No wallpapers in Pictures/Wallpapers";
                         font-size: 13px;
                         color: Theme.on-surface-variant;
                     }
@@ -784,22 +982,36 @@ export component SettingsApp inherits Window {
                             y: (parent.cell-height + 12px) * floor(index / 2);
                             width: parent.cell-width;
                             height: parent.cell-height;
-                            border-radius: 20px;
-                            clip: true;
-                            border-width: item.active ? 3px : 0px;
-                            border-color: Theme.accent;
-                            background: Theme.on-surface.with-alpha(0.1);
 
-                            Image {
-                                width: 100%;
-                                height: 100%;
+                            // The software renderer only clips to rectangles, so the image
+                            // comes with its corners already round. The outline goes around it.
+                            Rectangle {
+                                border-radius: parent.width * 0.06;
+                                border-width: item.active ? 3px : 0px;
+                                border-color: Theme.accent;
+                                background: item.loaded && !item.active
+                                    ? transparent
+                                    : Theme.on-surface.with-alpha(0.1);
+                            }
+
+                            if item.loaded: Image {
+                                x: item.active ? 6px : 0px;
+                                y: self.x * 9 / 16;
+                                width: parent.width - self.x * 2;
+                                height: parent.height - self.y * 2;
                                 source: item.thumbnail;
-                                image-fit: cover;
+                                image-fit: fill;
+                            }
+
+                            if item.failed: Text {
+                                text: "Can't open this image";
+                                font-size: 12px;
+                                color: Theme.on-surface-variant;
                             }
 
                             if item.active: Rectangle {
-                                x: parent.width - self.width - 8px;
-                                y: 8px;
+                                x: parent.width - self.width - 14px;
+                                y: 14px;
                                 width: 28px;
                                 height: 28px;
                                 border-radius: self.height / 2;

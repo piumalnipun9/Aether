@@ -98,6 +98,8 @@ pub mod duration {
     pub const MOVE: Duration = Duration::from_millis(350);
     /// Sliding between workspaces.
     pub const WORKSPACE: Duration = Duration::from_millis(400);
+    /// The desktop appearing after logging in or connecting a display.
+    pub const REVEAL: Duration = Duration::from_millis(600);
 }
 
 /// A running animation from 0.0 to 1.0.
@@ -177,6 +179,29 @@ impl MoveAnimation {
         let p = self.anim.value();
         let lerp = |from: f64| from + (1.0 - from) * p;
         (lerp(self.from_scale.0), lerp(self.from_scale.1))
+    }
+}
+
+/// An output going from black to showing the desktop, once all of it is there.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum Reveal {
+    /// The shell hasn't started.
+    #[default]
+    NotStarted,
+    /// Waiting for the wallpaper, the bar and the workspaces since then.
+    Waiting(Instant),
+    Running(Animation),
+    Done,
+}
+
+impl Reveal {
+    /// How much of the output is still black, from 0 to 1.
+    pub fn cover_alpha(&self) -> f32 {
+        match self {
+            Reveal::NotStarted | Reveal::Done => 0.0,
+            Reveal::Waiting(_) => 1.0,
+            Reveal::Running(anim) => 1.0 - anim.value() as f32,
+        }
     }
 }
 
@@ -391,6 +416,12 @@ impl Pinnacle {
                     .is_some_and(|sw| sw.anim.is_done())
                 {
                     state.workspace_switch = None;
+                }
+                if let Reveal::Running(anim) = state.reveal {
+                    running = true;
+                    if anim.is_done() {
+                        state.reveal = Reveal::Done;
+                    }
                 }
                 running |= state
                     .bar

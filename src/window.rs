@@ -641,6 +641,10 @@ impl Pinnacle {
 
         self.keyboard_focus_stack.remove(window);
 
+        for displaced in self.displaced_windows.values_mut() {
+            displaced.retain(|displaced| displaced.window != *window);
+        }
+
         let to_schedule = self.space.outputs_for_element(window);
         self.space.unmap_elem(window);
         self.loop_handle.insert_idle(move |state| {
@@ -760,7 +764,7 @@ impl Pinnacle {
 
                 Some(Rectangle::new(floating_loc, size))
             }
-            LayoutModeKind::Maximized => Some(non_exclusive_geo),
+            LayoutModeKind::Maximized => Some(maximized_geo(non_exclusive_geo)),
             LayoutModeKind::Fullscreen => Some(output_geo),
         }
     }
@@ -787,6 +791,24 @@ impl Pinnacle {
             }
         }
     }
+}
+
+/// The space around maximized windows, in logical pixels.
+///
+/// This is the inner and outer gaps of the config API's layouts by default, so that a
+/// maximized window is as big as one that's alone in the layout.
+const MAXIMIZED_GAP: i32 = 8;
+
+/// Where a maximized window goes in `zone`, the area windows can use.
+fn maximized_geo(zone: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+    let gap = MAXIMIZED_GAP
+        .min((zone.size.w - 1) / 2)
+        .min((zone.size.h - 1) / 2)
+        .max(0);
+    Rectangle::new(
+        zone.loc + Point::new(gap, gap),
+        (zone.size.w - gap * 2, zone.size.h - gap * 2).into(),
+    )
 }
 
 fn set_workspaces_to_output(workspaces: &mut IndexSet<Workspace>, output: &Output) {
