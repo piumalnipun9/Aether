@@ -455,6 +455,9 @@ export component SettingsApp inherits Window {
         if network.active {
             return "Connected, \{signal-text(network.bars)}";
         }
+        if !network.in-range {
+            return "Saved";
+        }
         if network.known {
             return "Saved, \{signal-text(network.bars)}";
         }
@@ -673,7 +676,7 @@ export component SettingsApp inherits Window {
                         }
                     }
 
-                    if page == SettingsPage.network && (prompt-ssid != "" || forget-ssid != ""): Group {
+                    if page == SettingsPage.network && prompt-ssid != "": Group {
                         VerticalLayout {
                             padding: 12px;
 
@@ -690,17 +693,6 @@ export component SettingsApp inherits Window {
                                     prompt-ssid = "";
                                 }
                             }
-
-                            if forget-ssid != "": ForgetPrompt {
-                                name: forget-ssid;
-                                confirmed => {
-                                    root.network-forgotten(forget-ssid);
-                                    forget-ssid = "";
-                                }
-                                cancelled => {
-                                    forget-ssid = "";
-                                }
-                            }
                         }
                     }
 
@@ -708,12 +700,17 @@ export component SettingsApp inherits Window {
                         VerticalLayout {
                             padding: 6px;
 
-                            if networks.length == 0: Row {
+                            if networks.length == 0 || !networks[0].in-range: Row {
                                 icon: Icons.wifi;
                                 title: "Looking for networks…";
                             }
 
-                            for network in networks: VerticalLayout {
+                            for network[index] in networks: VerticalLayout {
+                                if !network.in-range && (index == 0 || networks[index - 1].in-range): Section {
+                                    x: 16px;
+                                    text: "Saved, out of range";
+                                }
+
                                 Row {
                                     icon: network.bars >= 3
                                         ? Icons.wifi
@@ -721,10 +718,16 @@ export component SettingsApp inherits Window {
                                     title: network.ssid;
                                     subtitle: network-subtitle(network);
                                     active: network.active;
-                                    end-icon: network.known
-                                        ? Icons.close
-                                        : network.secured ? Icons.lock : "";
+                                    end-icon: network.secured && !network.known ? Icons.lock : "";
+                                    end-text: network.known ? "Forget" : "";
+                                    secondary-clicked => {
+                                        self.end-clicked();
+                                    }
                                     clicked => {
+                                        if !network.in-range {
+                                            self.end-clicked();
+                                            return;
+                                        }
                                         forget-ssid = "";
                                         if network.secured && !network.known && !network.active {
                                             prompt-ssid = prompt-ssid == network.ssid
@@ -743,6 +746,16 @@ export component SettingsApp inherits Window {
                                     }
                                 }
 
+                                if network.known && forget-ssid == network.ssid: ForgetPrompt {
+                                    name: network.ssid;
+                                    confirmed => {
+                                        root.network-forgotten(network.ssid);
+                                        forget-ssid = "";
+                                    }
+                                    cancelled => {
+                                        forget-ssid = "";
+                                    }
+                                }
                             }
                         }
                     }
@@ -801,7 +814,10 @@ export component SettingsApp inherits Window {
                                     title: device.name;
                                     subtitle: device-subtitle(device);
                                     active: device.connected;
-                                    end-icon: device.paired ? Icons.close : "";
+                                    end-text: device.paired ? "Forget" : "";
+                                    secondary-clicked => {
+                                        self.end-clicked();
+                                    }
                                     end-clicked => {
                                         forget-device-name = device.name;
                                         forget-device = device.id;

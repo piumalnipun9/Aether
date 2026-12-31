@@ -89,6 +89,13 @@ pub struct Network {
     pub active: bool,
     pub known: bool,
     pub connecting: bool,
+    /// Compositors from before this only sent the ones in range.
+    #[serde(default = "in_range")]
+    pub in_range: bool,
+}
+
+fn in_range() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

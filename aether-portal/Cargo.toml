@@ -1,0 +1,15 @@
+[package]
+name = "aether-portal"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Lets other apps open and save files with the file explorer"
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+async-process = "2"
+futures-lite = "2"
+percent-encoding = "2"
+tempfile = { workspace = true }
+zbus = "5"

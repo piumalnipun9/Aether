@@ -87,7 +87,7 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a new Wi-Fi connection gets to start connecting.
 const CONNECT_GRACE: Duration = Duration::from_secs(3);
 
-/// A Wi-Fi network in range.
+/// A Wi-Fi network that's in range or saved.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Network {
     pub ssid: String,
@@ -96,6 +96,7 @@ pub struct Network {
     pub active: bool,
     pub known: bool,
     pub connecting: bool,
+    pub in_range: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -572,6 +573,7 @@ impl Worker {
                 active: is_active && state == NM_STATE_ACTIVATED,
                 known: saved.contains_key(&ssid),
                 connecting: is_active && (NM_STATE_PREPARE..NM_STATE_ACTIVATED).contains(&state),
+                in_range: true,
             };
 
             match networks.iter_mut().find(|n| n.ssid == network.ssid) {
@@ -581,6 +583,22 @@ impl Worker {
                     other.connecting |= network.connecting;
                 }
                 None => networks.push(network),
+            }
+        }
+
+        // The rest of the saved ones, so that they can be forgotten from anywhere.
+        for ssid in saved.keys() {
+            let ssid = String::from_utf8_lossy(ssid).into_owned();
+            if !ssid.is_empty() && !networks.iter().any(|n| n.ssid == ssid) {
+                networks.push(Network {
+                    ssid,
+                    strength: 0,
+                    secured: false,
+                    active: false,
+                    known: true,
+                    connecting: false,
+                    in_range: false,
+                });
             }
         }
 
@@ -1110,13 +1128,18 @@ impl Worker {
     }
 }
 
-/// Connected and saved networks first, then the strongest ones.
+/// Connected and saved networks first, then the strongest ones, then those out of range
+/// by name.
 ///
 /// Signals change all the time, so networks that were already shown stay in the
 /// `previous` order, with new ones after them.
 fn sort_networks(networks: &mut [Network], previous: &[String]) {
-    networks.sort_by_key(|network| {
+    networks.sort_by_cached_key(|network| {
+        if !network.in_range {
+            return (true, true, true, 0, std::cmp::Reverse(0), network.ssid.to_lowercase());
+        }
         (
+            false,
             !(network.active || network.connecting),
             !network.known,
             previous
@@ -1124,6 +1147,7 @@ fn sort_networks(networks: &mut [Network], previous: &[String]) {
                 .position(|ssid| *ssid == network.ssid)
                 .unwrap_or(usize::MAX),
             std::cmp::Reverse(network.strength),
+            String::new(),
         )
     });
 }
@@ -1382,8 +1406,15 @@ mod tests {
             active,
             known,
             connecting: false,
+            in_range: true,
+        };
+        let away = |ssid: &str| Network {
+            in_range: false,
+            ..network(ssid, 0, true, false)
         };
         let mut networks = [
+            away("home"),
+            away("Cafe"),
             network("strong", 90, false, false),
             network("saved", 20, true, false),
             network("active", 10, true, true),
@@ -1391,7 +1422,7 @@ mod tests {
         ];
         sort_networks(&mut networks, &[]);
         let names = networks.iter().map(|n| n.ssid.as_str()).collect::<Vec<_>>();
-        assert_eq!(names, ["active", "saved", "strong", "weak"]);
+        assert_eq!(names, ["active", "saved", "strong", "weak", "Cafe", "home"]);
     }
 
     #[test]

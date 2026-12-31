@@ -1,0 +1,8 @@
+[Unit]
+Description=File chooser of the Aether desktop
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.impl.portal.desktop.aether
+ExecStart=%h/.local/bin/aether-portal
+Slice=session.slice

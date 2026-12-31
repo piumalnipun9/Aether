@@ -40,6 +40,7 @@ export struct NetworkItem {
     active: bool,
     known: bool,
     connecting: bool,
+    in-range: bool,
 }
 
 export struct BluetoothItem {
@@ -466,8 +467,13 @@ export component Row {
     in property <bool> active;
     // An icon at the end of the row, which is a button of its own.
     in property <string> end-icon;
+    // Says what that button does, instead of the icon.
+    in property <string> end-text;
+    property <length> end-width: end-text != "" ? 76px : end-icon != "" ? 36px : 0px;
     callback clicked();
     callback end-clicked();
+    // A right click anywhere on the row.
+    callback secondary-clicked();
 
     height: Sizes.row-height;
 
@@ -489,6 +495,11 @@ export component Row {
         clicked => {
             root.clicked();
         }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                root.secondary-clicked();
+            }
+        }
     }
 
     Icon {
@@ -501,7 +512,7 @@ export component Row {
 
     VerticalLayout {
         x: 52px;
-        width: parent.width - self.x - (end-icon != "" ? 56px : 14px);
+        width: parent.width - self.x - (end-width > 0px ? end-width + 20px : 14px);
         alignment: center;
 
         Text {
@@ -520,15 +531,25 @@ export component Row {
         }
     }
 
-    if end-icon != "": Rectangle {
+    if end-width > 0px: Rectangle {
         x: parent.width - self.width - 8px;
         y: (parent.height - self.height) / 2;
-        width: 36px;
+        width: end-width;
         height: 36px;
         border-radius: self.height / 2;
-        background: end-touch.has-hover ? Theme.on-surface.with-alpha(0.16) : transparent;
+        background: (active ? Theme.on-primary : Theme.on-surface).with-alpha(
+            end-touch.has-hover ? 0.2 : end-text != "" ? 0.1 : 0);
 
-        Icon {
+        if end-text != "": Text {
+            text: end-text;
+            font-size: 13px;
+            font-weight: 600;
+            color: active ? Theme.on-primary : Theme.on-surface;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        if end-text == "": Icon {
             x: 8px;
             y: 8px;
             size: 20px;
@@ -539,6 +560,11 @@ export component Row {
         end-touch := TouchArea {
             clicked => {
                 root.end-clicked();
+            }
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                    root.secondary-clicked();
+                }
             }
         }
     }
@@ -820,7 +846,10 @@ export component QuickSettings inherits Window {
             : 4, 1);
     property <length> list-height: min(
         list-rows * Sizes.row-height
-            + (page == Page.bluetooth && bluetooth-enabled ? 56px : 0px),
+            + (page == Page.bluetooth && bluetooth-enabled ? 56px : 0px)
+            // The heading above the ones out of range, which are last.
+            + (page == Page.wifi && networks.length > 0 && !networks[networks.length - 1].in-range
+                ? 28px : 0px),
         Sizes.row-height * 5);
     property <length> tiles-page-height:
         Sizes.header-height + 8px + sliders-height + grid-height + 6px + Sizes.footer-height;
@@ -880,6 +909,9 @@ export component QuickSettings inherits Window {
         }
         if network.active {
             return "Connected, \{signal-text(network.bars)}";
+        }
+        if !network.in-range {
+            return "Saved";
         }
         if network.known {
             return "Saved, \{signal-text(network.bars)}";
@@ -1323,7 +1355,8 @@ export component QuickSettings inherits Window {
                 VerticalLayout {
                     alignment: start;
 
-                    if page == Page.wifi && wifi-enabled && networks.length == 0: Row {
+                    if page == Page.wifi && wifi-enabled
+                        && (networks.length == 0 || !networks[0].in-range): Row {
                         icon: Icons.wifi;
                         title: "Looking for networks…";
                     }
@@ -1334,7 +1367,12 @@ export component QuickSettings inherits Window {
                     }
 
                     if page == Page.wifi: VerticalLayout {
-                        for network in networks: VerticalLayout {
+                        for network[index] in networks: VerticalLayout {
+                            if !network.in-range && (index == 0 || networks[index - 1].in-range): Section {
+                                x: 16px;
+                                text: "Saved, out of range";
+                            }
+
                             Row {
                                 icon: network.bars >= 3
                                     ? Icons.wifi
@@ -1342,10 +1380,16 @@ export component QuickSettings inherits Window {
                                 title: network.ssid;
                                 subtitle: network-subtitle(network);
                                 active: network.active;
-                                end-icon: network.known
-                                    ? Icons.close
-                                    : network.secured ? Icons.lock : "";
+                                end-icon: network.secured && !network.known ? Icons.lock : "";
+                                end-text: network.known ? "Forget" : "";
+                                secondary-clicked => {
+                                    self.end-clicked();
+                                }
                                 clicked => {
+                                    if !network.in-range {
+                                        self.end-clicked();
+                                        return;
+                                    }
                                     forget-ssid = "";
                                     if network.secured && !network.known && !network.active {
                                         prompt-ssid = prompt-ssid == network.ssid
@@ -1395,7 +1439,10 @@ export component QuickSettings inherits Window {
                                 title: device.name;
                                 subtitle: device-subtitle(device);
                                 active: device.connected;
-                                end-icon: device.paired ? Icons.close : "";
+                                end-text: device.paired ? "Forget" : "";
+                                secondary-clicked => {
+                                    self.end-clicked();
+                                }
                                 clicked => {
                                     root.bluetooth-clicked(device.id);
                                 }

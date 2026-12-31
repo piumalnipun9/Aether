@@ -474,6 +474,7 @@ fn apply_snapshot(
                 active: network.active,
                 known: network.known,
                 connecting: network.connecting,
+                in_range: network.in_range,
             })
             .collect(),
     );

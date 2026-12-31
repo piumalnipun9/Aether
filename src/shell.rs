@@ -1255,6 +1255,7 @@ impl OutputPanel {
                     active: network.active,
                     known: network.known,
                     connecting: network.connecting,
+                    in_range: network.in_range,
                 })
                 .collect(),
         );
@@ -2539,6 +2540,7 @@ impl State {
                     active: network.active,
                     known: network.known,
                     connecting: network.connecting,
+                    in_range: network.in_range,
                 })
                 .collect(),
             bluetooth_enabled: system.bluetooth_enabled,

@@ -42,6 +42,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aether-portal"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "async-process",
+ "futures-lite",
+ "percent-encoding",
+ "tempfile",
+ "zbus",
+]
+
+[[package]]
 name = "aether-settings"
 version = "0.1.0"
 dependencies = [
